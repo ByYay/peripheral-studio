@@ -83,6 +83,9 @@ class AutomationCoordinator:
         watch = getattr(service.provider, "watch_controls", None)
         if automation is not None and watch is not None:
             watch(self._on_control)
+        self._routing_errors = {}
+        self._closed = False
+        self._invalid = set()
         self._restore()
 
     def _restore(self) -> None:
@@ -110,7 +113,7 @@ class AutomationCoordinator:
             for control, action in controls.items():
                 try:
                     controls[control] = validate_action(action)
-                except ApiError as exc:
+                except (ApiError, TypeError, ValueError) as exc:
                     self._error = f"{control}: {exc}"
         self._assignments = assignments
         self._configure_runner()
@@ -119,18 +122,45 @@ class AutomationCoordinator:
             threading.Thread(target=self._apply_all_devices, name="assignment-restore", daemon=True).start()
 
     def _apply_all_devices(self) -> None:
-        for device_id in list(self._assignments):
+        with self._lock:
+            devices = list(self._assignments)
+        for device_id in devices:
             self.reapply(device_id)
 
-    def reapply(self, device_id: str) -> None:
+    def reapply(self, device_id: str, *, pending_only=False) -> None:
         """Send a device's routing again, e.g. after it powered off and came back."""
         if self._automation is None:
             return
-        for control, action in list(self._assignments.get(device_id, {}).items()):
-            try:
-                self._apply_device(device_id, control, action, wait=False)
-            except (ApiError, OSError, RuntimeError, ValueError) as exc:
-                self._error = f"{control}: {exc}"
+        with self._lock:
+            if self._closed:
+                return
+            for control, action in list(self._assignments.get(device_id, {}).items()):
+                if pending_only and action.get("type") != "default" and (device_id, control) not in self._routing_errors:
+                    continue
+                try:
+                    if action.get("type") == "default":
+                        release = getattr(self._service.provider, "restore_control_default", None)
+                        if release:
+                            release(device_id, control)
+                        else:
+                            self._apply_device(device_id, control, action)
+                        self._forget_reset(device_id, control)
+                    elif (device_id, control) not in self._invalid:
+                        self._apply_device(device_id, control, action, wait=False)
+                    self._routing_errors.pop((device_id, control), None)
+                except (ApiError, OSError, RuntimeError, ValueError) as exc:
+                    self._routing_errors[device_id, control] = f"{control}: {exc}"
+
+    def _forget_reset(self, device_id, control):
+        with self._service._profile_store_lock(self._path):
+            updated = {key: dict(value) for key, value in self._assignments.items()}
+            updated[device_id].pop(control, None)
+            remaining = {k: v for k, v in updated.items() if v}
+            if remaining:
+                self._service._save(remaining, self._path)
+            else:
+                self._path.unlink(missing_ok=True)
+            self._assignments = remaining
 
     def _apply_device(self, device_id: str, control: str, action: dict[str, str], **options) -> None:
         assign = getattr(self._service.provider, "assign_control", None)
@@ -140,7 +170,7 @@ class AutomationCoordinator:
     def _on_control(self, device_id: str, control: str) -> None:
         """A device reported a press of an app-routed control (e.g. a diverted MX Keys key)."""
         action = self._assignments.get(device_id, {}).get(control)
-        if action is None or runner_action(action) is None or self._automation.status().get("busy"):
+        if (device_id, control) in self._invalid or action is None or runner_action(action) is None or self._automation.status().get("busy"):
             return  # "disabled" keys do nothing; presses during a running action are dropped
         try:
             self._automation.execute(CONTROLS[device_id][control])
@@ -149,9 +179,18 @@ class AutomationCoordinator:
 
     def _bindings(self) -> dict[str, Action]:
         bindings = {}
+        self._invalid = set()
         for device_id, controls in self._assignments.items():
             for control, action in controls.items():
-                runnable = runner_action(action)
+                try:
+                    runnable = runner_action(validate_action(action))
+                    validate = getattr(self._automation, "validate_bindings", None)
+                    if runnable is not None and validate is not None:
+                        validate("devices", {CONTROLS[device_id][control]: runnable})
+                except (ApiError, OSError, ValueError, KeyError, TypeError) as exc:
+                    self._invalid.add((device_id, control))
+                    self._error = f"{control}: {exc}"
+                    continue
                 if runnable is not None:
                     bindings[CONTROLS[device_id][control]] = runnable
         return bindings
@@ -172,10 +211,11 @@ class AutomationCoordinator:
     def state(self) -> dict[str, Any]:
         with self._lock:
             status = self._automation.status() if self._automation is not None else {}
-            return {"available": self._automation is not None, "error": self._error or status.get("error"),
+            error = self._error or next(iter(self._routing_errors.values()), None) or status.get("error")
+            return {"available": self._automation is not None, "error": error,
                     "filePicker": self._pick_file is not None,
                     "media": list(MEDIA), "shortcuts": list(SHORTCUTS),
-                    "devices": {device_id: {"controls": list(controls),
+                    "devices": {device_id: {"controls": [c for c in controls if c not in getattr(self._service.provider, "unsupported_controls", {}).get(device_id, ())],
                                             "assignments": {control: dict(action) for control, action
                                                             in self._assignments.get(device_id, {}).items()}}
                                 for device_id, controls in CONTROLS.items()}}
@@ -183,40 +223,45 @@ class AutomationCoordinator:
     def save(self, device_id: str, control: str, body: Any) -> dict[str, Any]:
         if control not in CONTROLS.get(device_id, {}):
             raise ApiError(404, "not_found", "This control cannot be assigned.")
+        if control in getattr(self._service.provider, "unsupported_controls", {}).get(device_id, ()):
+            raise ApiError(409, "unsupported_setting", "This device cannot change this button independently.")
         action = validate_action(body)
         with self._lock, self._service._profile_store_lock(self._path):
-            if self._automation is not None:
-                try:
-                    self._apply_device(device_id, control, action)
-                except ApiError:
-                    raise
-                except (OSError, RuntimeError, ValueError) as exc:
-                    raise ApiError(409, "hardware_apply_failed", str(exc)) from None
             assignments = {key: dict(value) for key, value in self._assignments.items()}
             if action["type"] == "default":
                 assignments.get(device_id, {}).pop(control, None)
             else:
                 assignments.setdefault(device_id, {})[control] = action
             self._service._save({key: value for key, value in assignments.items() if value}, self._path)
+            if self._automation is not None:
+                try:
+                    self._apply_device(device_id, control, action)
+                except (ApiError, OSError, RuntimeError, ValueError) as exc:
+                    # Keep the previously accepted assignment across both retry and restart.
+                    previous = {key: dict(value) for key, value in self._assignments.items()}
+                    if getattr(exc.__cause__ or exc, "restore_default", False):
+                        previous.setdefault(device_id, {}).setdefault(control, {"type": "default"})
+                    self._service._save(previous, self._path)
+                    self._assignments = previous
+                    if isinstance(exc, ApiError):
+                        raise
+                    raise ApiError(409, "hardware_apply_failed", str(exc)) from exc
+            self._routing_errors.pop((device_id, control), None)
             self._assignments, self._error = assignments, None
             self._configure_runner()
         return self.state()
 
-    def clear(self) -> None:
-        """Delete every assignment; assigned controls get their own function back."""
-        with self._lock, self._service._profile_store_lock(self._path):
-            errors = []
-            if self._automation is not None:
-                for device_id, controls in self._assignments.items():
-                    for control in controls:
-                        try:
-                            # Without wait a sleeping keyboard gets its keys back when it wakes up.
-                            self._apply_device(device_id, control, {"type": "default"}, wait=False)
-                        except (ApiError, OSError, RuntimeError, ValueError) as exc:
-                            errors.append(f"{control}: {exc}")
-            self._path.unlink(missing_ok=True)
-            self._assignments, self._error = {}, errors[0] if errors else None
-            self._configure_runner()
+    def default_requests(self):
+        """Persist native reset requests before publishing a clear to the runner."""
+        if not self._automation:
+            return {}
+        return {device: {control: {"type": "default"} for control in controls}
+                for device, controls in self._assignments.items() if controls}
+
+    def install_default_requests(self, resets):
+        self._routing_errors.clear()
+        self._assignments, self._error = resets, None
+        self._configure_runner()
 
     def pick_file(self) -> dict[str, Any]:
         if self._pick_file is None:
@@ -225,5 +270,7 @@ class AutomationCoordinator:
         return {"path": path if isinstance(path, str) and path else None}
 
     def close(self) -> None:
+        with self._lock:
+            self._closed = True
         if self._automation is not None:
             self._automation.close()

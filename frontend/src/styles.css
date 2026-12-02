@@ -606,6 +606,10 @@ input[type=range] {
   margin:10px 0 28px;
 }
 
+.color-preview[data-spectrum]>span {
+  background:linear-gradient(90deg,#ff0000,#ffd000,#00ff3c,#00e1ff,#0050ff,#8c00ff,#ff0090);
+}
+
 .color-preview small {
   font-size:7px;
   letter-spacing:2px;
@@ -624,6 +628,10 @@ input[type=range] {
   justify-content:space-between;
   align-items:center;
   gap:8px;
+}
+
+.color-swatches.effect-swatches {
+  flex-wrap:wrap;
 }
 
 .color-swatches>button,.custom-color {
@@ -1553,6 +1561,11 @@ body {
   animation:toast-in .25s ease-out;
 }
 
+.cs2-fields { border:0; margin:10px 0 0; padding:0; min-width:0; }
+.cs2-fields label:not(.setting-switch) { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.cs2-fields input[type=number], .cs2-fields select { max-width:60%; }
+.cs2-preview { display:flex; gap:4px; background:#000; padding:8px; border-radius:6px; }
+.cs2-preview span { height:12px; flex:1; border-radius:3px; }
 .profiles-menu-head {
   display:flex;
   justify-content:space-between;
@@ -1662,3 +1675,8 @@ body {
     font-size:10px;
   }
 }
+
+.sync-editor { border:0; padding:0; margin:0; min-width:0; }
+.custom-swatch { display:flex; align-items:center; gap:10px; }
+.custom-swatch input[type=color] { width:36px; height:34px; padding:0; }
+

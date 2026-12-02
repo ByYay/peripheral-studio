@@ -13,9 +13,21 @@ from datetime import datetime, timezone
 
 
 # Only the DPI button is managed: native DPI cycling, disabled, or F23 for an app action.
+AEROX_PRODUCTS = (0x1838, 0x183A, 0x1878, 0x187A)
 AEROX_WIRED = (0x183A, 0x187A)  # rivalcfg aerox3_wireless_wired: the mouse connected by its cable
 DPI_BUTTON_MAPPINGS = {'dpi': 'buttons(button6=dpi)', 'disabled': 'buttons(button6=disabled)',
                        'action': 'buttons(button6=F23)'}
+
+
+# The Windows HID backend uses shared discovery state, including inside rivalcfg.get_mouse.
+_discovery_lock = threading.RLock()
+# Reader and writer instances use the same physical command/response endpoint.
+_aerox_io_lock = threading.RLock()
+
+
+def hid_interfaces(hid, *ids):
+    with _discovery_lock:
+        return hid.enumerate(*ids)
 
 
 class DeviceError(RuntimeError):
@@ -31,7 +43,7 @@ class PeripheralAPI:
 
     def __init__(self, *, allow_unverified_writes=False):
         self.allow_unverified_writes = allow_unverified_writes
-        self._lock = threading.RLock()
+        self._lock = _aerox_io_lock
 
     def catalog(self):
         return [
@@ -52,19 +64,18 @@ class PeripheralAPI:
         if any(k.startswith("RIVALCFG_") for k in os.environ):
             raise DeviceError("rivalcfg_environment_override_not_allowed")
         try:
-            devices = importlib.import_module("rivalcfg.devices")
+            hid = importlib.import_module("hid")
             mouse = importlib.import_module("rivalcfg.mouse")
         except ImportError as exc:
             raise DeviceError("missing_dependency: rivalcfg") from exc
-        candidates = [d for d in devices.list_plugged_devices()
-                      if d["vendor_id"] == 0x1038 and d["product_id"] in
-                      (0x1838, 0x183A, 0x1878, 0x187A)]
-        # With its cable plugged in the mouse works in wired mode; the receiver then cannot reach it.
-        wired = [d for d in candidates if d["product_id"] in AEROX_WIRED]
-        candidates = wired or candidates
-        if len(candidates) != 1:
-            raise DeviceError("device_missing_or_ambiguous")
-        return mouse.get_mouse(vendor_id=0x1038, product_id=candidates[0]["product_id"])
+        with _discovery_lock:
+            candidates = {d["product_id"] for d in hid_interfaces(hid, 0x1038)
+                          if d["product_id"] in (0x1838, 0x183A, 0x1878, 0x187A)}
+            # Each transport exposes several HID interfaces. Prefer the cable when present.
+            candidates = candidates.intersection(AEROX_WIRED) or candidates
+            if len(candidates) != 1:
+                raise DeviceError("device_missing_or_ambiguous")
+            return mouse.get_mouse(vendor_id=0x1038, product_id=candidates.pop())
 
     def status(self, device_id):
         with self._lock:
@@ -85,15 +96,21 @@ class PeripheralAPI:
         method = self._validate(setting, value)
         if not self.allow_unverified_writes:
             raise DeviceError("hardware_writes_disabled_pending_verification")
+        # Aerox exposes a write-only full map. The vendor encoder resets every
+        # omitted button, so a single-button edit cannot use that command.
+        if setting == "buttons_mapping":
+            raise DeviceError("Cannot safely read or change a single Aerox button mapping.")
         with self._lock:
             mouse = self._open(device_id)
             try:
                 if setting == "rainbow_effect":
-                    getattr(mouse, method)()
+                    reply = getattr(mouse, method)()
                 else:
-                    getattr(mouse, method)(value)
+                    reply = getattr(mouse, method)(value)
+                if reply is not None and not reply:
+                    raise DeviceError("Mouse did not acknowledge the command")
                 return {"id": device_id, "setting": setting, "requested": value,
-                        "status": "sent", "readback_verified": False}
+                        "status": "sent" if reply is None else "acknowledged", "readback_verified": False}
             finally:
                 mouse.close()
 
@@ -107,16 +124,14 @@ class PeripheralAPI:
             raise DeviceError("hardware_writes_disabled_pending_verification")
         with self._lock:
             mouse = self._open(device_id)
-            # rivalcfg waits 50 ms after each command by default; the Aerox 3
-            # Wireless commands already wait for the mouse's reply, and 15 ms
-            # keeps an animation smooth (measured 2026-11-10, no hangs observed).
-            mouse.command_delay = 0.015
         def set_color(zone, color):
             self._validate("top_color", color)
             if zone not in ("z1", "z2", "z3"):
                 raise ValueError("unknown zone")
             with self._lock:
-                getattr(mouse, f"set_{zone}_color")(color)
+                reply = getattr(mouse, f"set_{zone}_color")(color)
+                if reply is not None and not reply:  # receiver timed out; wired commands return None
+                    raise DeviceError("Mouse did not acknowledge the lighting command")
         try:
             yield set_color
         finally:

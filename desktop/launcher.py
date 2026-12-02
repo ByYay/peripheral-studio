@@ -24,6 +24,7 @@ from .single_instance import SingleInstance
 from .tray import TrayController
 from .actions import open_url, request_script_approval, script_interpreter
 from .autostart import Autostart
+from .mouse_acceleration import MouseAcceleration
 from .strings import text
 
 
@@ -54,11 +55,6 @@ def run(*, static_dir: Path | None = None, data_dir: Path | None = None,
     if not (static_dir / "index.html").is_file():
         raise LaunchError("error.frontend")
 
-    try:
-        webview = importlib.import_module("webview")
-    except ImportError as exc:
-        raise LaunchError("error.dependencies") from exc
-
     if data_dir is None:
         local_data = os.environ.get("LOCALAPPDATA")
         base = Path(local_data) if local_data else Path.home() / "AppData" / "Local"
@@ -68,6 +64,11 @@ def run(*, static_dir: Path | None = None, data_dir: Path | None = None,
     if not instance.first:
         instance.notify_running()  # The running app shows its window; this launch ends.
         return
+
+    try:
+        webview = importlib.import_module("webview")
+    except ImportError as exc:
+        raise LaunchError("error.dependencies") from exc
 
     logs = AppLog(data_dir / "logs")
     try:
@@ -111,9 +112,10 @@ def _serve(webview, static_dir: Path, data_dir: Path, mode: str, instance) -> No
         chosen = window.create_file_dialog(dialog, allow_multiple=False)
         return chosen[0] if chosen else None
 
-    autostart = Autostart()
+    autostart = Autostart() if mode == "hardware" else None
     try:
-        autostart.refresh()  # the EXE may have been moved since the entry was made
+        if autostart is not None:
+            autostart.refresh()  # the EXE may have been moved since the entry was made
     except OSError:
         pass
     try:
@@ -121,6 +123,7 @@ def _serve(webview, static_dir: Path, data_dir: Path, mode: str, instance) -> No
             host="127.0.0.1", port=0, data_dir=data_dir, token=token,
             static_dir=static_dir.resolve(), mode=mode, automation_service=automation,
             pick_file=pick_file, autostart=autostart,
+            mouse_acceleration=MouseAcceleration() if mode == "hardware" else None,
         )
     except BaseException:
         if automation is not None:
@@ -167,6 +170,10 @@ def _serve(webview, static_dir: Path, data_dir: Path, mode: str, instance) -> No
 
         server.service.add_preference_listener(apply_language)
         server.service.add_device_listener(tray.check_now)  # low-battery alert for a device that came back
+        if mode == 'hardware':
+            def configure_mouse_idle(enabled, minutes):
+                tray.set_mouse_idle(server.service.set_mouse_light_idle if enabled else None, minutes)
+            server.service.bind_mouse_idle(configure_mouse_idle)
         tray.start()
         # Explicit selection prevents falling back to the legacy MSHTML engine.
         lifecycle.run(lambda: webview.start(gui="edgechromium", debug=False, private_mode=True, icon=str(ICON)))

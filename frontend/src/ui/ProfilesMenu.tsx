@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import type { Profile, ProfileState, Trigger } from '../types';
 import { useI18n } from '../i18n';
+import type { GameLive, GamePreview } from '../types';
+import { GamePanel } from './GamePanel';
 import { Icon } from './Icon';
 
 const defaultTrigger: Trigger = { type: 'time', start: '22:00', end: '07:00' };
@@ -43,7 +45,8 @@ function RuleFields({ value, onChange, busy, onPickFile }: { value: Trigger; onC
   </div>;
 }
 
-export function ProfilesMenu({ profiles, state, busy, dirty, onPickFile, onActivate, onCreate, onSaveRule, onDelete, onClearData, onClose }: {
+export function ProfilesMenu({ keyboardLevel, onPreview, live, onGameChange, profiles, state, busy, dirty, onPickFile, onActivate, onCreate, onSaveRule, onDelete, onClearData, onClose }: {
+  keyboardLevel:number; onPreview: (value:GamePreview) => void; live: GameLive | null; onGameChange: (enabled: boolean) => void;
   profiles: Profile[]; state: ProfileState | null; busy: boolean; dirty: boolean; onPickFile?: () => Promise<string | null>;
   onActivate: (profile: Profile) => void; onCreate: (name: string, trigger?: Trigger) => void; onSaveRule: (profile: Profile, trigger: Trigger) => void;
   onDelete: (profile: Profile) => void; onClearData: () => void; onClose: () => void;
@@ -88,6 +91,7 @@ export function ProfilesMenu({ profiles, state, busy, dirty, onPickFile, onActiv
 
   return <div className="profiles-menu" role="dialog" aria-label={t('profiles.menu')}>
     <div className="profiles-menu-head"><strong>{t('profiles.title')}</strong><button className="text-button" onClick={onClose}>{t('action.close')}</button></div>
+    <GamePanel keyboardLevel={keyboardLevel} onPreview={onPreview} live={live} onChange={onGameChange} />
     {profiles.length === 0 && <p className="empty-hint">{t('profiles.empty')}</p>}
     {section(t('profiles.main'), t('profiles.mainHint'), profiles.filter(profile => profile.kind === 'main'))}
     {section(t('profiles.automatic'), t('profiles.automaticHint'), profiles.filter(profile => profile.kind === 'automatic'))}

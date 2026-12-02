@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import struct
 import threading
 import time
@@ -471,6 +472,61 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual([c for c in calls if c[1].endswith('_color')],
                          [('aerox-3', zone, '#800000') for zone in ('top_color', 'middle_color', 'bottom_color')])
 
+    def test_idle_mouse_stays_dark_until_activity_and_restores_latest_settings(self):
+        manager = HardwareManager()
+        manager._hid = Mock()
+        send = Mock()
+        manager._writer = Mock()
+        manager._writer.color_session.return_value = nullcontext(send)
+        manager.set_mouse_light_idle(True)
+        self.assertEqual([call.args for call in send.call_args_list],
+                         [('z1', '#000000'), ('z2', '#000000'), ('z3', '#000000')])
+        manager.apply('aerox-3', {'lightingColor': '#304050'})
+        manager._writer.set_setting.assert_not_called()
+        manager.sync_player.plans = {'aerox-3': [
+            {'effect': 'cycle', 'spectrum': False, 'colors': ['#ff0000'], 'seconds': 4, 'zones': ['front']}]}
+        with patch.object(manager.sync_player, 'open') as start:
+            manager.sync_player.tick()
+            start.assert_not_called()
+        manager.set_mouse_light_idle(False)
+        self.assertFalse(manager.aerox_idle_dark)
+        self.assertEqual([call.args[2] for call in manager._writer.set_setting.call_args_list],
+                         ['#ff0000', '#304050', '#304050'])
+
+    def test_presence_probes_headset_using_current_scan(self):
+        manager = HardwareManager()
+        manager._hid = Mock()
+        handle = manager._hid.device.return_value
+        manager._hid.enumerate.side_effect = [[dict(vendor_id=0x046d, product_id=0x0afe,
+                                                   usage_page=0xff43, usage=0x0202, path=b'headset')], []]
+        with patch('hardware.runtime.HidppReader') as reader:
+            self.assertTrue(manager._presence_state()[2])
+            self.assertFalse(manager._presence_state()[2])
+        self.assertEqual(manager._hid.enumerate.call_count, 2)
+        handle.open_path.assert_called_once_with(b'headset')
+        reader.return_value.adc_battery.assert_called_once()
+        handle.close.assert_called_once()
+
+    def test_mouse_view_and_presence_share_battery_probe_until_transport_changes(self):
+        manager = HardwareManager()
+        manager._hid = Mock()
+        def receiver(path, pid):
+            return {'vendor_id': 0x1038, 'product_id': pid, 'path': path}
+        dongle = receiver(b'dongle', 0x1838)
+        manager._hid.enumerate.return_value = [dongle]
+        manager._api.status = Mock(return_value={'battery_percent': 75, 'charging': False})
+        self.assertTrue(manager._presence_state()[1])
+        self.assertEqual(manager._scan()[0]['batteryPercent'], 75)
+        manager._api.status.assert_called_once()
+        manager._hid.enumerate.return_value = [dongle, receiver(b'cable', 0x183a)]
+        self.assertTrue(manager._presence_state()[1])
+        self.assertEqual(manager._api.status.call_count, 2)
+        manager.forget_readings()
+        with patch('hardware.runtime.AEROX_STATUS_INTERVAL', 0):
+            manager._presence_state()
+            manager._scan()
+        self.assertEqual(manager._api.status.call_count, 4)
+
     def test_cache_is_isolated_and_avoids_repeat_io(self):
         manager = HardwareManager()
         with patch.object(manager, '_scan', return_value=[]) as scan:
@@ -544,7 +600,7 @@ class RuntimeTests(unittest.TestCase):
     def test_unknown_battery_preserved(self):
         manager = HardwareManager()
         manager._hid = Mock()
-        manager._hid.enumerate.return_value = [{'vendor_id':0x1038,'product_id':0x1838}]
+        manager._hid.enumerate.return_value = [{'vendor_id':0x1038,'product_id':0x1838,'path':b'receiver'}]
         with patch.object(manager._api, 'status', return_value={'battery_percent':None,'charging':None}):
             device = next(d for d in manager.enumerate_devices() if d['id'] == 'aerox-3')
             self.assertIsNone(device['batteryPercent'])

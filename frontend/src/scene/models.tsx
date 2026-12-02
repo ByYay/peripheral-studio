@@ -1,12 +1,13 @@
+import { gameFrame, gameTime } from '../gameFrame';
 import { memo, useCallback, useEffect, useMemo, useRef } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
-import { BufferGeometry, Color } from 'three';
+import { BufferGeometry, Color, LinearSRGBColorSpace, SRGBColorSpace } from 'three';
 import type { Device } from '../types';
 import { buildHeadset, buildKeyboard, buildMouse, buildStand, KEYBOARD_LIFT, KEYBOARD_TILT } from './geometry';
 import { headsetMaterials, keyboardMaterials, mouseMaterials, standMaterials } from './materials';
 import type { FloatUniform, Highlight } from './materials';
 import { createFabricTexture, createGlowTexture, createLegendTextures, createStrapTexture } from './textures';
-import { backlightLevel, effectRate, LIGHT_ZONES, lightingAmount, sampleLighting, zoneColor } from './lighting';
+import { backlightLevel, breathingGain, canShowDeviceLights, effectRate, LIGHT_ZONES, lightingAmount, mouseCyclePhase, previewEffectZones, sampleLighting, zoneColor } from './lighting';
 import type { PreviewAnimation } from './lighting';
 
 /** Lighting effects are slow fades: 30 frames/s looks the same as the display rate at half the GPU work. */
@@ -43,22 +44,78 @@ function useAsset<T>(create: () => T, dispose: (value: T) => void, deps: unknown
  * spectrum use per-zone phase offsets (front -> rear, top -> bottom). Requests frames only while animating,
  * at most EFFECT_FRAME_MS apart.
  */
-function useLightZones(device: Device, effect: PreviewAnimation, zones: readonly string[], phases: readonly number[], apply: (index: number, color: Color, level: number) => void) {
+function useLightZones(device: Device, effect: PreviewAnimation, reduced: boolean, zones: readonly string[], phases: readonly number[], apply: (index: number, color: Color, level: number) => void) {
   const invalidate = useThree(state => state.invalidate);
   const key = zones.map(zone => zoneColor(device.settings, zone)).join('|');
   const bases = useMemo(() => key.split('|').map(hex => new Color(hex)), [key]);
   const amount = lightingAmount(device);
+  const effects = useMemo(() => (device.colorEffects ?? []).flatMap(plan => previewEffectZones(device.id, plan)).map(plan => ({
+    ...plan, sample: new Color(), palette: plan.colors.map(hex =>
+      new Color().setHex(Number.parseInt(hex.slice(1), 16), LinearSRGBColorSpace)),
+  })), [device.id, device.colorEffects]);
+  const active = canShowDeviceLights(device) ? effects : [];
+  const selected = active.reduce((count, plan) => count + plan.zones.length, 0);
+  const animateLocal = effect !== 'static' && amount > 0 && selected < zones.length;
+  const animateSync = !reduced && active.some(plan => (plan.brightness ?? amount * 100) > 0 && (
+    plan.effect === 'fade' || plan.spectrum || plan.palette.length > 1 ||
+    (plan.game && (plan.game.style !== 'solid' || plan.game.entry || plan.game.base))
+  ));
+  const animated = animateLocal || animateSync;
   const rate = effectRate(effect, device.settings.lightingSpeed);
   const scratch = useMemo(() => new Color(), []);
   const pending = useRef<number | null>(null);
-  useEffect(() => { invalidate(); }, [bases, amount, effect, apply, invalidate]);
+  const dirty = useRef(true);
+  useEffect(() => {
+    dirty.current = true;
+    invalidate();
+  }, [bases, amount, effect, rate, apply, invalidate, effects, reduced, selected]);
   useEffect(() => () => { if (pending.current !== null) window.clearTimeout(pending.current); }, []);
   useFrame(({ clock }) => {
-    for (let i = 0; i < bases.length; i++) {
-      const level = sampleLighting(scratch, bases[i], amount, effect, clock.elapsedTime * rate, phases[i]);
-      apply(i, scratch, level);
+    if (!dirty.current && !animated) return;
+    dirty.current = false;
+    const now = reduced || !active.length ? 0 : Date.now();
+    for (const sync of active) {
+      const { sample: synced, palette } = sync;
+      const position = reduced ? 0.5 : now / (1000 * sync.seconds) + sync.phase;
+      const fade = sync.effect === 'fade';
+      const gain = fade ? breathingGain(position) : 1;
+      if (sync.game) {
+        const t = reduced ? sync.game.started + sync.seconds / 2 : gameTime();
+        const frame = gameFrame(sync.game, sync.zones[0], t);
+        synced.setHex(parseInt(frame.color.slice(1),16), LinearSRGBColorSpace)
+          .multiplyScalar(frame.level * (sync.brightness ?? 100) / 100).convertSRGBToLinear();
+        continue;
+      }
+      const palettePosition = fade ? position - 0.5 : position;
+      const step = Math.floor(palettePosition), fraction = palettePosition - step;
+      if (sync.spectrum) {
+        synced.setHSL(((palettePosition % 6 + 6) % 6) / 6, 1, 0.5, SRGBColorSpace).convertLinearToSRGB();
+      } else {
+        const index = (step % palette.length + palette.length) % palette.length;
+        synced.copy(palette[index]);
+        synced.lerp(palette[(index + 1) % palette.length], fraction * fraction * (3 - 2 * fraction));
+      }
+      const level = sync.brightness === undefined ? amount : sync.brightness / 100;
+      synced.multiplyScalar(gain * level).convertSRGBToLinear();
     }
-    if (effect !== 'static' && amount > 0 && pending.current === null) {
+    for (let i = 0; i < bases.length; i++) {
+      const overlay = active.find(plan => plan.zones.includes(zones[i]));
+      if (overlay) {
+        apply(i, overlay.sample, 1);
+      } else {
+        const phase = effect === 'breathing' ? 0 : device.id === 'aerox-3' && device.settings.lightingEffect === 'rainbow'
+          ? mouseCyclePhase(i) / 6 : phases[i];
+        const level = sampleLighting(scratch, bases[i], amount, effect, clock.elapsedTime * rate, phase);
+        if (effect === 'breathing') {
+          // The device scales its RGB bytes before the display's sRGB conversion.
+          scratch.convertLinearToSRGB().multiplyScalar(level).convertSRGBToLinear();
+          apply(i, scratch, 1);
+        } else {
+          apply(i, scratch, level);
+        }
+      }
+    }
+    if (animated && pending.current === null) {
       pending.current = window.setTimeout(() => { pending.current = null; invalidate(); }, EFFECT_FRAME_MS);
     }
   });
@@ -83,7 +140,7 @@ export const MXKeysMini = memo(function MXKeysMini({ backlight, rim, highlight }
 /** Top and bottom zones; the phase step makes breathing/spectrum travel top -> bottom. */
 const HEADSET_PHASES = [0, 0.12] as const;
 
-export const G733 = memo(function G733({ device, effect, rim, highlight }: { device: Device; effect: PreviewAnimation; rim: FloatUniform; highlight?: Highlight }) {
+export const G733 = memo(function G733({ device, effect, reducedMotion, rim, highlight }: { device: Device; effect: PreviewAnimation; reducedMotion: boolean; rim: FloatUniform; highlight?: Highlight }) {
   const parts = useAsset(buildHeadset, disposeGeometries, []);
   const textures = useAsset(() => ({ fabric: createFabricTexture(), dots: createStrapTexture(), glow: createGlowTexture() }),
     value => { value.fabric.dispose(); value.dots.dispose(); value.glow.dispose(); }, []);
@@ -94,7 +151,7 @@ export const G733 = memo(function G733({ device, effect, rim, highlight }: { dev
     // Both cups show the same two zones; the soft spill sprites take the mix of top and bottom.
     if (index === 1) for (const sprite of materials.sprites) sprite.color.copy(zones[0].value).add(zones[1].value).multiplyScalar(0.25);
   }, [materials]);
-  useLightZones(device, effect, LIGHT_ZONES.g733, HEADSET_PHASES, apply);
+  useLightZones(device, effect, reducedMotion, LIGHT_ZONES.g733, HEADSET_PHASES, apply);
   return <group>
     <mesh geometry={parts.plastic} material={materials.plastic} castShadow receiveShadow userData={S.plastic} />
     <mesh geometry={parts.panels} material={materials.panel} userData={S.plastic} />
@@ -119,13 +176,13 @@ export const HeadsetStand = memo(function HeadsetStand() {
 
 const MOUSE_PHASES = [0, 0.2, 0.4] as const;
 
-export const Aerox3 = memo(function Aerox3({ device, effect, rim, highlight }: { device: Device; effect: PreviewAnimation; rim: FloatUniform; highlight?: Highlight }) {
+export const Aerox3 = memo(function Aerox3({ device, effect, reducedMotion, rim, highlight }: { device: Device; effect: PreviewAnimation; reducedMotion: boolean; rim: FloatUniform; highlight?: Highlight }) {
   const parts = useAsset(buildMouse, disposeGeometries, []);
   const materials = useAsset(() => mouseMaterials(rim, highlight), value => value.dispose(), [rim, highlight]);
   const apply = useCallback((index: number, color: Color, level: number) => {
     materials.zones[index].value.copy(color).multiplyScalar(level);
   }, [materials]);
-  useLightZones(device, effect, LIGHT_ZONES['aerox-3'], MOUSE_PHASES, apply);
+  useLightZones(device, effect, reducedMotion, LIGHT_ZONES['aerox-3'], MOUSE_PHASES, apply);
   return <group>
     <mesh geometry={parts.shell} material={materials.shell} castShadow receiveShadow userData={S.shell} />
     <mesh geometry={parts.walls} material={materials.walls} userData={S.walls} />

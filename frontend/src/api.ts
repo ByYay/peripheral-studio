@@ -1,4 +1,4 @@
-import type { Device, Language, Preferences, Profile, ProfileState, Settings, Trigger } from './types';
+import type { Device, GameDevice, GameTrack, GameView, GameProfile, GameLive, Language, LightSync, Preferences, Profile, ProfileState, Settings, Trigger } from './types';
 
 /** Messages stay English; the UI translates them by code (see i18n.ts). */
 export class ApiRequestError extends Error {
@@ -23,7 +23,7 @@ if (fragment.has('token')) {
   window.history.replaceState(null, '', window.location.pathname + window.location.search);
 }
 
-async function request<T>(path: string, method = 'GET', body?: unknown, timeoutMs = 8000): Promise<T> {
+async function request<T>(path: string, method = 'GET', body?: unknown, timeoutMs = 8000, expectedProfile?: string | null): Promise<T> {
   if (!token) throw new ApiRequestError('session_unavailable', 'Session unavailable. Close and reopen the desktop application.');
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
@@ -32,6 +32,7 @@ async function request<T>(path: string, method = 'GET', body?: unknown, timeoutM
       method,
       headers: {
         'X-UPM-Token': token,
+        ...(expectedProfile !== undefined ? { 'X-UPM-Profile': expectedProfile ?? '' } : {}),
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -61,11 +62,14 @@ export async function getDevices(): Promise<Device[]> {
   return (await request<{ devices: Device[] }>('/devices')).devices;
 }
 export interface ProfileList { profiles: Profile[]; profileState: ProfileState }
+export function getSnapshot(): Promise<ProfileList & { lighting: LightSync; devices: Device[]; assignments: AssignmentState; mode: 'simulation' | 'hardware'; devicesRevision: number }> {
+  return request('/snapshot');
+}
 export function getProfiles(): Promise<ProfileList> {
   return request('/profiles');
 }
-export async function updateSettings(id: string, patch: Settings): Promise<Device> {
-  return (await request<{ device: Device }>(`/devices/${encodeURIComponent(id)}/settings`, 'PATCH', patch)).device;
+export async function updateSettings(id: string, patch: Settings, expectedProfile?: string | null): Promise<Device> {
+  return (await request<{ device: Device }>(`/devices/${encodeURIComponent(id)}/settings`, 'PATCH', patch, 8000, expectedProfile)).device;
 }
 /** Without a trigger a main profile (it becomes the chosen one); with one an automatic profile. */
 export function createProfile(name: string, trigger?: Trigger): Promise<{ profile: Profile; profileState: ProfileState }> {
@@ -86,13 +90,34 @@ export function activateProfile(id: string): Promise<{ devices: Device[]; profil
 }
 
 /** devicesRevision changes when devices come, go or get their saved settings back. */
-export function getHealth(): Promise<{ mode: 'simulation' | 'hardware'; devicesRevision?: number }> { return request('/health'); }
+export function previewGame(profile: GameProfile, device: GameDevice, event: string): Promise<GameTrack> {
+  return request('/cs2/preview', 'POST', { profile, device, event });
+}
+export function getGame(): Promise<GameView> { return request('/cs2'); }
+export function saveGame(profile: GameProfile, consent: boolean): Promise<GameView> { return request('/cs2', 'PUT', { profile, consent }); }
+export function selectGame(active: boolean): Promise<GameView> { return request('/cs2/select', 'POST', { active }); }
+export function gameLive(revision?: number): Promise<GameLive> { return request('/cs2/live' + (revision === undefined ? '' : '?' + revision)); }
+export function getHealth(): Promise<{ cs2Enabled?: boolean; mode: 'simulation' | 'hardware'; devicesRevision?: number; lightingDelivery?: Record<string, string> }> { return request('/health'); }
+export function mouseAcceleration(enabled?: boolean): Promise<{ enabled: boolean }> {
+  return enabled === undefined ? request('/mouse-acceleration') : request('/mouse-acceleration', 'PUT', { enabled });
+}
+export function lightSync(config?: LightSync, expectedProfile?: string | null): Promise<LightSync> {
+  return config ? request('/light-sync', 'PUT', config, 8000, expectedProfile) : request('/light-sync');
+}
 export function getPreferences(): Promise<Preferences> { return request('/preferences'); }
+const languageSession = crypto.randomUUID();
+let languageSequence = 0;
 export function savePreferences(language: Language): Promise<Preferences> {
-  return request('/preferences', 'PUT', { language });
+  return request('/preferences', 'PUT', { language, languageSession, languageSequence: ++languageSequence });
 }
 export function saveStartWithWindows(enabled: boolean): Promise<Preferences> {
   return request('/preferences', 'PUT', { startWithWindows: enabled });
+}
+export function saveIdleMinutes(mouseIdleMinutes: number): Promise<Preferences> {
+  return request('/preferences', 'PUT', { mouseIdleMinutes });
+}
+export function saveMouseLightIdle(enabled: boolean): Promise<Preferences> {
+  return request('/preferences', 'PUT', { mouseLightIdle: enabled });
 }
 export type ActionType = 'default' | 'disabled' | 'open' | 'url' | 'media' | 'shortcut';
 export interface Assignment { type: ActionType; path?: string; url?: string; key?: string; preset?: string }

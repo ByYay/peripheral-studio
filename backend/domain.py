@@ -41,6 +41,17 @@ LIGHTING_SPEEDS = ("slow", "normal", "fast")
 COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 
 
+def merge_settings(current, patch):
+    """Merge a device edit; a new general color replaces previous zone overrides."""
+    merged = {**current, **patch}
+    if "lightingColor" in patch:
+        if "lightingZones" not in patch:
+            merged.pop("lightingZones", None)
+    elif "lightingZones" in patch:
+        merged["lightingZones"] = {**current.get("lightingZones", {}), **patch["lightingZones"]}
+    return merged
+
+
 def validate_settings_shape(values: Any) -> dict[str, Any]:
     """Validate stored intent without assuming a currently connected device."""
     if not isinstance(values, dict):

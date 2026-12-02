@@ -1,10 +1,23 @@
 import { Color } from 'three';
-import type { LightingEffect, LightingSpeed, Settings } from '../types';
+import type { Device, LightingEffect, LightingSpeed, Settings } from '../types';
 
 export type PreviewAnimation = 'static' | 'breathing' | 'spectrum';
 
 /** Lighting zones rendered per device, in the order of the geometry `zone` attribute channels. */
 export const LIGHT_ZONES = { 'aerox-3': ['front', 'middle', 'rear'], 'g733': ['top', 'bottom'] } as const;
+
+// Phase in palette steps, matching the three hardware zones.
+export function mouseCyclePhase(index: number) {
+  return -0.5 * index;
+}
+
+type PreviewEffect = NonNullable<Device['colorEffects']>[number];
+
+export function previewEffectZones(device: Device['id'], plan: PreviewEffect): PreviewEffect[] {
+  if (device !== 'aerox-3' || plan.effect !== 'cycle' || plan.zones.length < 2) return [plan];
+  const order: readonly string[] = LIGHT_ZONES['aerox-3'];
+  return plan.zones.map(zone => ({ ...plan, zones: [zone], phase: mouseCyclePhase(order.indexOf(zone)) }));
+}
 
 export function brightness(value: number | undefined) {
   return Number.isFinite(value) ? Math.min(100, Math.max(0, value!)) / 100 : 0.65;
@@ -31,11 +44,19 @@ export function resolveEffect(effect: LightingEffect | undefined, fallback: Prev
   return fallback;
 }
 
+type DisplayConnection = { connection: string; status?: { code: string } };
+
+export function canShowDeviceLights(device: DisplayConnection) {
+  return device.connection === 'simulated' || (device.connection === 'connected'
+    && (!device.status || device.status.code === 'connected'));
+}
+
 /**
  * Zone intensity 0..1 for a device. Safety rule: a non-simulated device without an acknowledged
  * lightingBrightness stays dark (never infer real lighting state).
  */
-export function lightingAmount(device: { connection: string; settings: { lightingBrightness?: number } }) {
+export function lightingAmount(device: DisplayConnection & { settings: { lightingBrightness?: number } }) {
+  if (!canShowDeviceLights(device)) return 0;
   return device.connection !== 'simulated' && device.settings.lightingBrightness === undefined
     ? 0 : brightness(device.settings.lightingBrightness);
 }
@@ -52,11 +73,21 @@ export function effectRate(animation: PreviewAnimation, speed: LightingSpeed | u
   return 1;
 }
 
+export function breathingGain(position: number) {
+  const phase = position - Math.floor(position);
+  const ramp = 1 - Math.abs(2 * phase - 1);
+  const edge = Math.min(ramp, 1 - ramp);
+  const corner = 0.16;
+  const distance = edge < corner ? edge * edge / (2 * corner) : edge - corner / 2;
+  const rise = distance / (1 - corner);
+  return 0.05 + 0.95 * (ramp <= 0.5 ? rise : 1 - rise);
+}
+
 // Mutates a reusable Color: no per-frame allocations or React state updates.
 // At rate 1 breathing takes 4 s and the spectrum 6 s, like the devices' normal speed.
 export function sampleLighting(target: Color, base: string | Color, amount: number, animation: PreviewAnimation, seconds: number, phase = 0) {
   target.set(base);
   if (animation === 'spectrum') target.setHSL((seconds / 6 + phase) % 1, 0.85, 0.60);
-  const pulse = animation === 'breathing' ? 0.55 + 0.45 * (0.5 + 0.5 * Math.sin(seconds * Math.PI / 2 + phase * Math.PI * 2)) : 1;
+  const pulse = animation === 'breathing' ? breathingGain(seconds / 4 + phase) : 1;
   return amount * pulse;
 }

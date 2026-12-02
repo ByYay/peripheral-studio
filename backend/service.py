@@ -14,8 +14,8 @@ import time
 from typing import Any
 import uuid
 
-from . import profile_rules
-from .domain import ApiError, validate_settings, validate_settings_shape
+from . import light_sync, profile_rules
+from .domain import ApiError, merge_settings, validate_settings, validate_settings_shape
 from .providers import DeviceProvider, HardwareProvider, SimulatedProvider
 
 
@@ -25,6 +25,7 @@ LOGGER = logging.getLogger(__name__)
 RESTORE_INTERVAL = 20
 # Seconds between checks of the automatic profiles' rules (time ranges, running programs).
 RULES_INTERVAL = 5
+MAX_PROFILE_BYTES = 1024 * 1024
 DEFAULT_PROFILE = {"tr": "Varsayılan", "en": "Default"}
 
 
@@ -43,17 +44,26 @@ def system_language() -> str:
     return "en"
 
 
-def saved_language(directory: str | Path) -> str | None:
-    """Read the stored choice; a missing or damaged preference is never fatal."""
-    path = Path(directory) / "preferences.json"
+def _saved_preferences(directory: str | Path, filename="preferences.json", *, strict=False) -> dict:
+    """A missing or damaged preference is never fatal."""
+    path = Path(directory) / filename
     try:
         if path.stat().st_size <= 64 * 1024:
             stored = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(stored, dict) and stored.get("language") in LANGUAGES:
-                return stored["language"]
-    except (OSError, ValueError):
+            if isinstance(stored, dict):
+                return stored
+        raise ValueError("Invalid preferences file")
+    except FileNotFoundError:
         pass
-    return None
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ApiError(500, "persistence_failed", "Existing preferences could not be read.") from exc
+    return {}
+
+
+def saved_language(directory: str | Path) -> str | None:
+    language = _saved_preferences(directory).get("language")
+    return language if language in LANGUAGES else None
 
 
 class DeviceService:
@@ -68,10 +78,20 @@ class DeviceService:
         directory = Path(data_dir) if data_dir is not None else default_data_dir()
         self._path = directory / ("profiles.hardware.json" if mode == "hardware" else "profiles.json")
         self._state_path = directory / ("profile-state.hardware.json" if mode == "hardware" else "profile-state.json")
-        self._desired_path = directory / "hardware-settings.json"
-        self._preferences_path = directory / "preferences.json"
-        self._language = saved_language(directory)
+        self._desired_path = directory / ("hardware-settings.json" if mode == "hardware" else "simulation-settings.json")
+        self._last_creation = None
+        self._sync_path = directory / f"light-sync.{mode}.json"
+        self._assignments_path = directory / ("assignments.json" if mode == "hardware" else "assignments.simulation.json")
+        self._reset_path = self._path.with_suffix(".resetting")
+        self._creation_path = self._path.with_suffix(".creating")
+        self._deletion_path = self._path.with_suffix(".deleting")
+        self._preferences_path = directory / ("preferences.json" if mode == "hardware" else "preferences.simulation.json")
+        self._stored_preferences = _saved_preferences(directory, self._preferences_path.name)
+        language = self._stored_preferences.get('language')
+        self._language = language if language in LANGUAGES else None
+        self._configure_mouse_idle = None
         self._preference_listeners = []
+        self._language_sequences = {}
         self._closed = False
         self._profiles: list[dict[str, Any]] = []
         # One main profile is chosen; an automatic profile applies while its rule holds, and when
@@ -82,21 +102,52 @@ class DeviceService:
         self._dismissed: set[str] = set()  # automatic profiles set aside by choosing a main one, until their rule ends
         self._holding: list[str] | None = None  # automatic profiles whose rule held at the last check
         self._pending: set[str] = set()  # devices still to receive a profile's settings (hardware)
+        self._profile_pending = set()
         self._rules_thread = None
         self._rules_wake = threading.Event()
         with self._profile_store_lock():
-            self._refresh_profiles()
+            self._refresh_profiles(watch_rules=False)
         self._read_state()
         from .automation_service import AutomationCoordinator
-        self.automation = AutomationCoordinator(self, automation_service, directory / "assignments.json", pick_file)
+        self.automation = AutomationCoordinator(self, automation_service, self._assignments_path, pick_file)
+        self._presence_lock = threading.Lock()
+        self._sessions = {}
+        self._routed = set()
         self._restored: set[str] = set()
         self._stopping = threading.Event()
         self._recheck = threading.Event()
         self.devices_revision = 0  # changes when devices came or went, so a window refreshes at once
         self._device_listeners = []
+        self._sync_config = deepcopy(light_sync.DEFAULT)
+        if self._sync_path.exists():
+            try:
+                self._sync_config = light_sync.load_saved(json.loads(self._sync_path.read_text(encoding="utf8")))
+            except (ValueError, OSError):
+                LOGGER.exception("Could not read synchronized lighting settings")
+        active = self._profile(self._applied_id)
+        self._unfinished_profile = None
+        if active:
+            # Older profiles kept their active overlay in the per-mode workspace file.
+            if "lighting" not in active and self._sync_path.exists():
+                with self._profile_store_lock():
+                    active = {**active, "lighting": deepcopy(self._sync_config)}
+                    self._store_profile(active)
+            self._install_profile_snapshot(active)
+        elif self.mode == "simulation" and self._desired_path.exists():
+            self.provider.restore_profile(self._read_desired())
+        if isinstance(self.provider, HardwareProvider):
+            player = getattr(self.provider.manager, "sync_player", None)
+            if player is not None:
+                player.bind_restore_store(directory / "headset-restore.json")
+        from .cs2 import CS2Profile
+        self.cs2 = CS2Profile(self, directory)
+        self._configure_lights()
+        self.cs2.start()
         self._watch_rules_if_needed()
+        self._restore_worker = None
         if mode == "hardware":
-            threading.Thread(target=self._watch_devices, name="restore-settings", daemon=True).start()
+            self._restore_worker = threading.Thread(target=self._watch_devices, name="restore-settings", daemon=True)
+            self._restore_worker.start()
             watch = getattr(self.provider, "watch_presence", None)
             if watch is not None:
                 watch(self.devices_changed)
@@ -135,10 +186,47 @@ class DeviceService:
             finally:
                 release()
 
-    def _refresh_profiles(self):
+    def _recover_creation(self):
+        # Under the profile store lock. The state file commits the new IDs.
+        if not self._creation_path.exists():
+            return
+        record = json.loads(self._creation_path.read_text(encoding="utf8"))
+        state = json.loads(self._state_path.read_text(encoding="utf8")) if self._state_path.exists() else {}
+        committed = record["active"] in (state.get("lastCreatedProfileId"), state.get("appliedProfileId"))
+        if committed:
+            self._last_creation = record["active"]  # Also adopt a legacy commit before the selection changes.
+        elif self._path.exists():
+            profiles = json.loads(self._path.read_text(encoding="utf8"))
+            retained = [p for p in profiles if p["id"] not in record["added"]]
+            if len(retained) != len(profiles):
+                self._save(retained)
+        self._discard_creation_record()
+
+    def _discard_creation_record(self):
+        try:
+            self._creation_path.unlink(missing_ok=True)
+        except OSError as exc:
+            # The state file already decides the outcome. Cleanup is repeatable.
+            LOGGER.warning("Profile transaction cleanup pending: %s", exc)
+
+    def _recover_deletion(self):
+        if not self._deletion_path.exists():
+            return
+        record = json.loads(self._deletion_path.read_text(encoding="utf8"))
+        stored = json.loads(self._path.read_text(encoding="utf8"))
+        if any(p["id"] == record["id"] for p in stored):
+            # The list replacement is the commit point. Restore the former selection
+            # if the app stopped after staging the new state but before removing the ID.
+            self._save(record["before"], self._state_path)
+        self._deletion_path.unlink()
+
+    def _refresh_profiles(self, *, watch_rules=True):
+        self._recover_profile_reset()
+        self._recover_creation()
+        self._recover_deletion()
         if self._path.exists():
             try:
-                if self._path.stat().st_size > 1024 * 1024:
+                if self._path.stat().st_size > MAX_PROFILE_BYTES:
                     raise ValueError("Profile store exceeds 1 MiB.")
                 loaded = json.loads(self._path.read_text(encoding="utf-8"))
                 self._validate_store(loaded)
@@ -148,19 +236,23 @@ class DeviceService:
         else:
             self._profiles = []
         self._forget_missing()
+        if watch_rules:
+            self._watch_rules_if_needed()
 
     def _validate_store(self, profiles: Any) -> None:
         if not isinstance(profiles, list) or len(profiles) > 100:
             raise ValueError("Invalid profile list.")
         seen = set()
         for profile in profiles:
-            if not isinstance(profile, dict) or not {"id", "name", "settings"} <= set(profile) <= {"id", "name", "kind", "settings", "trigger"}:
+            if not isinstance(profile, dict) or not {"id", "name", "settings"} <= set(profile) <= {"id", "name", "kind", "settings", "trigger", "lighting"}:
                 raise ValueError("Invalid profile.")
             if not isinstance(profile["id"], str) or not profile["id"] or profile["id"] in seen:
                 raise ValueError("Invalid profile ID.")
             profile["id"].encode("utf-8")
             seen.add(profile["id"])
             self._name(profile["name"])
+            if "lighting" in profile:
+                light_sync.load_saved(profile["lighting"])
             self._validate_snapshot(profile["settings"])
             profile.setdefault("kind", "main")  # profiles saved before automatic profiles existed
             if profile["kind"] not in ("main", "automatic") or (profile["kind"] == "automatic") != ("trigger" in profile):
@@ -188,6 +280,12 @@ class DeviceService:
             if self._state_path.stat().st_size <= 64 * 1024:
                 stored = json.loads(self._state_path.read_text(encoding="utf-8"))
                 if isinstance(stored, dict):
+                    self._last_creation = stored.get("lastCreatedProfileId", self._last_creation)
+                    manual = stored.get("manual")
+                    self._manual = manual if isinstance(manual, str) else None
+                    dismissed, holding = stored.get("dismissed"), stored.get("holding")
+                    self._dismissed = {i for i in dismissed if isinstance(i, str)} if isinstance(dismissed, list) else set()
+                    self._holding = [i for i in holding if isinstance(i, str)] if isinstance(holding, list) else None
                     self._main_id, self._applied_id = stored.get("mainProfileId"), stored.get("appliedProfileId")
         except (OSError, ValueError):
             pass
@@ -197,9 +295,13 @@ class DeviceService:
             self._applied_id = None
         self._forget_missing()
 
+    def _state_record(self):
+        return {"lastCreatedProfileId": self._last_creation, "mainProfileId": self._main_id, "appliedProfileId": self._applied_id,
+                "manual": self._manual, "dismissed": sorted(self._dismissed), "holding": self._holding}
+
     def _write_state(self) -> None:
         with self._profile_store_lock(self._state_path):
-            self._save({"mainProfileId": self._main_id, "appliedProfileId": self._applied_id}, self._state_path)
+            self._save(self._state_record(), self._state_path)
 
     def profile_state(self) -> dict[str, Any]:
         with self._lock:
@@ -210,13 +312,18 @@ class DeviceService:
     def _watch_rules_if_needed(self) -> None:
         """Check the rules only while an automatic profile exists."""
         with self._lock:
-            if self._rules_thread is None and any(p["kind"] == "automatic" for p in self._profiles):
+            if not self._closed and self._rules_thread is None and any(p["kind"] == "automatic" for p in self._profiles):
                 self._rules_thread = threading.Thread(target=self._watch_rules, name="profile-rules", daemon=True)
                 self._rules_thread.start()
 
     def _watch_rules(self) -> None:
         while not self._stopping.is_set():
             try:
+                with self._lock:
+                    if not any(p["kind"] == "automatic" for p in self._profiles):
+                        self.check_rules(apps=frozenset())  # settle after an external deletion as well
+                        self._rules_thread = None
+                        return
                 self.check_rules()
             except Exception:
                 LOGGER.exception("Checking automatic profiles failed")
@@ -226,44 +333,75 @@ class DeviceService:
     def check_rules(self, now: datetime | None = None, apps: frozenset[str] | None = None) -> None:
         """Apply the profile that should be active now (the clock and running programs decide)."""
         with self._lock:
-            profiles = deepcopy(self._profiles)
+            profiles = [{key: p[key] for key in ("id", "kind", "trigger")}
+                        for p in self._profiles if p["kind"] == "automatic"]
         if apps is None:
             apps = profile_rules.running_apps() if profile_rules.needs_apps(profiles) else frozenset()
         holding = profile_rules.active(profiles, now or datetime.now(), apps)
         with self._lock:
-            holding = [i for i in holding if self._profile(i) is not None]  # deleted meanwhile
+            if self._closed:
+                return
+            current_rules = [{key: p[key] for key in ("id","kind","trigger")}
+                             for p in self._profiles if p["kind"] == "automatic"]
+            if profiles != current_rules:
+                self._rules_wake.set()
+                return  # a rule changed during the process scan; recompute from its committed values
+            before = self._selection()
+            previous = (self._manual, self._dismissed.copy(), self._holding, self._applied_id)
             if self._holding is not None and set(holding) != set(self._holding):
                 self._manual = None  # a rule started or ended: the rules decide again
             self._holding = holding
             self._dismissed &= set(holding)  # set aside only until its rule ends
-            self._settle()
+            self._settle(before)
+            if previous[3] == self._applied_id and previous[:3] != (self._manual, self._dismissed, self._holding):
+                try:
+                    self._write_state()
+                except Exception:
+                    self._manual, self._dismissed, self._holding, self._applied_id = previous
+                    raise
 
-    def _settle(self) -> None:
+    def _selection(self):
+        return self._main_id, self._applied_id, self._manual, self._dismissed.copy(), self._holding
+
+    def _settle(self, before) -> None:
         """Give the devices the profile that should be active, if they do not have it."""
         holding = [i for i in self._holding or () if i not in self._dismissed]
         target = self._manual or (holding[0] if holding else None) or self._main_id
         if target is not None and target != self._applied_id:
-            self._switch(target)
+            self._switch(target, before)
 
-    def _switch(self, profile_id: str) -> None:
+    def _switch(self, profile_id: str, before) -> None:
         profile = self._profile(profile_id)
-        snapshot = deepcopy(profile["settings"])
-        if self.mode == "hardware":
-            # Devices that are off or asleep get these settings when they come back.
-            with self._profile_store_lock(self._desired_path):
-                desired = self._read_desired()
-                for device_id, values in snapshot.items():
-                    if values:
-                        desired.setdefault(device_id, {}).update(values)
-                self._save(desired, self._desired_path)
-            self._pending |= {device_id for device_id, values in snapshot.items() if values}
-            self._recheck.set()
-        else:
-            self.provider.apply(self._validate_snapshot(snapshot))
-        self._applied_id = profile_id
-        self._write_state()
+        # The state file is the commit point. All device targets are derived from
+        # this profile on startup as well as here, even after an interrupted write.
+        try:
+            if "lighting" not in profile:
+                self._store_profile({**profile, "lighting": deepcopy(light_sync.DEFAULT)})
+            self._applied_id = profile_id
+            self._write_state()
+        except Exception:
+            self._main_id, self._applied_id, self._manual, self._dismissed, self._holding = before
+            raise
+        self._unfinished_profile = profile_id
+        self._finish_profile()
         self.devices_revision += 1  # an open window shows the new settings and active profile
         LOGGER.info("Profile %s applied", profile_id)
+
+    def _finish_profile(self):
+        if self._unfinished_profile is not None:
+            self._install_profile_snapshot(self._profile(self._unfinished_profile))
+            self._configure_lights()
+            self._unfinished_profile = None
+
+    def _install_profile_snapshot(self, profile):
+        snapshot = deepcopy(self._validate_snapshot(profile["settings"]))
+        if self.mode == "hardware":
+            self._pending = {device for device, values in snapshot.items() if values}
+            self._profile_pending = self._pending.copy()
+            self._recheck.set()
+        else:
+            self.provider.restore_profile(snapshot)
+        self._sync_config = deepcopy(profile.get("lighting", light_sync.DEFAULT))
 
     def _current_snapshot(self) -> dict[str, dict[str, Any]]:
         devices = self.provider.devices()
@@ -302,6 +440,7 @@ class DeviceService:
 
     def devices(self) -> list[dict[str, Any]]:
         with self._lock:
+            self._finish_profile()
             devices = [d.to_dict() for d in self.provider.devices()]
             if self.mode == "hardware":
                 with self._profile_store_lock(self._desired_path):
@@ -311,6 +450,9 @@ class DeviceService:
             return devices
 
     def _read_desired(self):
+        active = self._profile(self._applied_id)
+        if self.mode == "hardware" and active is not None:
+            return deepcopy(active["settings"])
         if not self._desired_path.exists():
             return {}
         if self._desired_path.stat().st_size > 1024 * 1024:
@@ -326,19 +468,35 @@ class DeviceService:
                 raise ApiError(409, "device_disconnected", f"Device {device_id} is not connected.")
             validate_settings(device, values)
         applied = []
+        receipts = {}
         for device_id, values in pending.items():
-            try:
-                self.provider.apply({device_id: deepcopy(values)})
-                applied.append(device_id)
+            # The active profile (or the workspace without a profile) owns intent.
+            if self._applied_id is not None:
+                self._remember(device_id, values)
+            else:
                 with self._profile_store_lock(self._desired_path):
                     desired = self._read_desired()
-                    desired.setdefault(device_id, {}).update(values)
+                    desired[device_id] = merge_settings(desired.get(device_id, {}), values)
                     self._save(desired, self._desired_path)
+            retrying = device_id in self._pending
+            target = self._read_desired()[device_id] if retrying else values
+            if device_id in self._profile_pending:
+                target = self._profile_target(devices[device_id], target)
+            self._pending.add(device_id)
+            try:
+                receipts.update(self.provider.apply({device_id: deepcopy(target)}) or {})
+                applied.append(device_id)
+                self._pending.discard(device_id)
+                self._profile_pending.discard(device_id)
             except (ApiError, OSError, RuntimeError, ValueError) as exc:
-                raise ApiError(409, "hardware_apply_failed", str(exc),
+                self._recheck.set()
+                LOGGER.warning("Saved settings for %s are pending: %s", device_id, exc)
+                raise ApiError(409, "saved_hardware_pending", "Settings saved. Device delivery failed and will be retried.",
                                {"appliedDeviceIds": applied, "failedDeviceId": device_id,
                                 "devices": [d.to_dict() for d in self.provider.devices()],
                                 "partialApplyPossible": True}) from exc
+
+        return receipts
 
     def _watch_devices(self):
         """Apply the saved settings at startup and keep them applied: the mouse and headset
@@ -355,7 +513,11 @@ class DeviceService:
     def devices_changed(self, device_ids) -> None:
         """Devices appeared, came back or changed connection (seconds after it happened): restore
         their settings now and let the window and the tray update."""
-        self._restored -= set(device_ids)
+        with self._presence_lock:
+            for device in device_ids:
+                self._sessions[device] = self._sessions.get(device, 0) + 1
+                self._restored.discard(device)
+                self._routed.discard(device)
         self.devices_revision += 1
         self.recheck_devices()
         for listener in list(self._device_listeners):
@@ -377,33 +539,72 @@ class DeviceService:
     def restore_settings(self) -> None:
         """Send the saved settings to a device that appeared or came back, and to a device that
         reports different settings (e.g. the headset was switched off and on between checks)."""
+        with self._lock:
+            if self._closed:
+                return
+            self._finish_profile()
+        with self._presence_lock:
+            sessions = self._sessions.copy()
         ready = {d.id: d for d in self.provider.devices()
                  if d.connection == "connected" and (d.status or {}).get("code") == "connected"}
-        self._restored &= set(ready)  # a device that went away is restored again when it returns
+        with self._presence_lock:
+            self._routed.intersection_update(ready)
+            self._restored &= set(ready)  # a device that went away is restored again when it returns
         for device_id, device in ready.items():
             if self._stopping.is_set():
                 return
-            returned = device_id not in self._restored
+            with self._presence_lock:
+                returned = device_id not in self._restored
+                route_all = device_id not in self._routed
+            if route_all:
+                self.automation.reapply(device_id)
+                with self._presence_lock:
+                    if sessions.get(device_id, 0) == self._sessions.get(device_id, 0):
+                        self._routed.add(device_id)
+            else:
+                self.automation.reapply(device_id, pending_only=True)
             with self._lock:
+                if self._closed:
+                    return
+                pending = device_id in self._pending
+                reports = (device.telemetry or {}).get("writeVerification") == "readback"
+                if not returned and not pending and not reports:
+                    continue
                 with self._profile_store_lock(self._desired_path):
                     saved = self._read_desired().get(device_id, {})
-                switched = device_id in self._pending  # a profile was activated
-                reports = (device.telemetry or {}).get("writeVerification") == "readback"
                 # A device that cannot report its settings only gets them again when it returns.
-                differs = bool(saved) and (switched or not (reports and self._matches(device.settings, saved)))
-                if not returned and not switched and not (reports and differs):
+                differs = bool(saved) and (pending or not (reports and self._matches(device.settings, saved)))
+                if not returned and not pending and not (reports and differs):
                     continue
                 try:
                     if differs:
-                        self.provider.apply({device_id: deepcopy(validate_settings(device, saved))})
+                        target = deepcopy(saved)
+                        if device_id in self._profile_pending:
+                            target = self._profile_target(device, target)
+                        self.provider.apply({device_id: validate_settings(device, target)})
                         self.devices_revision += 1
                 except (ApiError, OSError, RuntimeError, ValueError) as exc:
+                    self._pending.add(device_id)
                     LOGGER.warning("Saved settings for %s not applied yet: %s", device_id, exc)
-                    continue  # retried on the next check
+                    continue  # leave the settings restore pending independently of routing
                 self._pending.discard(device_id)
-            if returned:
-                self.automation.reapply(device_id)
-            self._restored.add(device_id)
+                self._profile_pending.discard(device_id)
+            with self._presence_lock:
+                if sessions.get(device_id, 0) == self._sessions.get(device_id, 0):
+                    self._restored.add(device_id)
+
+    @staticmethod
+    def _profile_target(device, saved):
+        target = dict(saved)
+        if device.id in light_sync.ZONES and "lightingColor" in target:
+            zones = device.limits.get("lightingZones")
+            if zones:
+                target["lightingZones"] = {**dict.fromkeys(zones, target["lightingColor"]), **target.get("lightingZones", {})}
+            if "static" in device.limits.get("lightingEffects", ()):
+                target.setdefault("lightingEffect", "static")
+            if device.limits.get("lightingSpeedEffects"):
+                target.setdefault("lightingSpeed", "normal")
+        return target
 
     @staticmethod
     def _matches(current, saved) -> bool:
@@ -416,30 +617,54 @@ class DeviceService:
             unused |= {"lightingColor", "lightingZones"}  # the cycle shows every color
         if saved.get("backlightMode") != "manual":
             unused.add("backlightLevel")  # automatic mode picks the level itself
+        if "lightingZones" in saved and "lightingZones" not in unused:
+            observed = current.get("lightingZones", {})
+            if any(observed.get(z) != c for z, c in saved["lightingZones"].items()):
+                return False
+            unused.add("lightingZones")
         return all(current.get(key) == value for key, value in saved.items() if key not in unused)
-    def update(self, device_id: str, values: Any) -> dict[str, Any]:
+    def _check_profile(self, expected_profile):
+        if expected_profile is not ... and expected_profile != self._applied_id:
+            raise ApiError(409, "profile_changed", "The active profile changed. Review the settings before applying.")
+
+    def update(self, device_id: str, values: Any, *, expected_profile=...) -> dict[str, Any]:
         with self._lock:
+            self._check_profile(expected_profile)
+            self._finish_profile()
             device = next((d for d in self.provider.devices() if d.id == device_id), None)
             if device is None:
                 raise ApiError(404, "device_not_found", "Device not found.")
             validated = validate_settings(device, values)
+            receipt = None
             if self.mode == "hardware":
-                self._apply_hardware({device_id: validated})
+                receipt = self._apply_hardware({device_id: validated}).get(device_id)
             else:
+                self._remember(device_id, validated)
                 self.provider.apply({device_id: validated})
-            self._remember(device_id, validated)
-            return next(d for d in self.devices() if d["id"] == device_id)
+            result = next(d for d in self.devices() if d["id"] == device_id)
+            if receipt:
+                result.setdefault("telemetry", {})["lastWrite"] = receipt
+            return result
 
     def _remember(self, device_id: str, values: dict[str, Any]) -> None:
         """A change made while a profile is active belongs to that profile."""
-        if self._applied_id is None or not values:
+        if not values:
+            return
+        if self._applied_id is None:
+            if self.mode == "simulation" and self._desired_path.exists():
+                saved = self._read_desired()
+                saved[device_id] = merge_settings(saved.get(device_id, {}), deepcopy(values))
+                self._save(saved, self._desired_path)
             return
         with self._profile_store_lock():
             self._refresh_profiles()
             profile = self._profile(self._applied_id)
             if profile is not None:
-                profile["settings"].setdefault(device_id, {}).update(deepcopy(values))
-                self._save(self._profiles)
+                updated = deepcopy(self._profiles)
+                target = next(item for item in updated if item["id"] == profile["id"])
+                target["settings"][device_id] = merge_settings(target["settings"].get(device_id, {}), deepcopy(values))
+                self._save(updated)
+                self._profiles = updated
 
     def profiles(self) -> list[dict[str, Any]]:
         with self._lock, self._profile_store_lock():
@@ -475,12 +700,15 @@ class DeviceService:
                 taken = {p["name"].casefold() for p in profiles} | {name.casefold()}
                 while (fallback := base if number == 1 else f"{base} {number}").casefold() in taken:
                     number += 1
-                main = {"id": uuid.uuid4().hex, "name": fallback, "kind": "main", "settings": deepcopy(snapshot)}
+                main = {"id": uuid.uuid4().hex, "name": fallback, "kind": "main", "settings": deepcopy(snapshot), "lighting": self.light_sync()}
                 profiles.append(main)
-            profile = {"id": uuid.uuid4().hex, "name": name, "kind": kind, "settings": snapshot}
+            profile = {"id": uuid.uuid4().hex, "name": name, "kind": kind, "settings": snapshot, "lighting": self.light_sync()}
             if trigger is not None:
                 profile["trigger"] = trigger
             profiles.append(profile)
+            self._save({"active": profile["id"], "added": [p["id"] for p in profiles[len(self._profiles):]]},
+                       self._creation_path)
+            previous = self._main_id, self._applied_id, self._manual, self._dismissed.copy(), self._last_creation
             self._save(profiles)
             self._profiles = profiles
             if default:
@@ -489,8 +717,17 @@ class DeviceService:
                 self._choose_main(profile["id"])
             else:
                 self._manual = profile["id"]
+            self._last_creation = profile["id"]
             self._applied_id = profile["id"]  # it holds the current settings: nothing to send
-            self._write_state()
+            try:
+                self._write_state()
+            except Exception:
+                self._main_id, self._applied_id, self._manual, self._dismissed, self._last_creation = previous
+                self._profiles = self._profiles[:-1-int(default)]
+                self._recover_creation()
+                raise
+            self._discard_creation_record()
+            self.cs2.select(False)
             self._watch_rules_if_needed()
             self._rules_wake.set()
             return deepcopy(profile)
@@ -508,14 +745,20 @@ class DeviceService:
             if "trigger" in body and profile["kind"] != "automatic":
                 raise ApiError(400, "invalid_profile", "Only automatic profiles have a rule.")
             trigger = profile_rules.validate_trigger(body["trigger"]) if "trigger" in body else None
+            profile = profile.copy()
             if name is not None:
                 self._unique_name(name, profile_id)
                 profile["name"] = name
             if trigger is not None:
                 profile["trigger"] = trigger
-            self._save(self._profiles)
+            self._store_profile(profile)
             self._rules_wake.set()  # the new rule may hold now
             return deepcopy(profile)
+
+    def _store_profile(self, profile):
+        updated = [profile if p["id"] == profile["id"] else p for p in self._profiles]
+        self._save(updated)
+        self._profiles = updated
 
     def _choose_main(self, profile_id: str) -> None:
         self._main_id = profile_id
@@ -532,11 +775,13 @@ class DeviceService:
                 if profile is None:
                     raise ApiError(404, "profile_not_found", "Profile not found.")
                 self._validate_snapshot(profile["settings"])
+                before = self._selection()
                 if profile["kind"] == "main":
                     self._choose_main(profile_id)
                 else:
                     self._manual = profile_id
-                self._switch(profile_id)  # again even when active: the devices may have drifted
+                self._switch(profile_id, before)  # again even when active: the devices may have drifted
+            self.cs2.select(False)
             if self.mode == "hardware":
                 self.restore_settings()  # devices that are off get it when they come back
             return {"devices": self.devices(), "profile": deepcopy(profile), "profileState": self.profile_state()}
@@ -549,48 +794,179 @@ class DeviceService:
                 raise ApiError(404, "profile_not_found", "Profile not found.")
             if profile_id == self._main_id and profiles:
                 raise ApiError(409, "main_profile_in_use", "Choose another main profile before deleting this one.")
-            self._save(profiles)
+            before = self._state_record()
+            main = None if self._main_id == profile_id else self._main_id
+            manual = None if self._manual == profile_id else self._manual
+            holding = [i for i in self._holding or () if i != profile_id]
+            dismissed = self._dismissed - {profile_id}
+            active = self._applied_id
+            if active == profile_id:
+                active = manual or next((i for i in holding if i not in dismissed), main)
+                if not profiles:
+                    # Stage the workspace fallback while the active profile still owns intent.
+                    snapshot = self._read_desired() if self.mode == "hardware" else self._current_snapshot()
+                    self._save(snapshot, self._desired_path)
+                    self._save(self._sync_config, self._sync_path)
+            after = {"lastCreatedProfileId":self._last_creation, "mainProfileId":main, "manual":manual, "holding":holding,
+                     "dismissed":sorted(dismissed), "appliedProfileId":active}
+            self._save({"id":profile_id, "before":before}, self._deletion_path)
+            try:
+                self._save(after, self._state_path)
+                self._save(profiles)
+            except Exception:
+                self._recover_deletion()
+                raise
             self._profiles = profiles
-            if self._applied_id == profile_id:
-                self._applied_id = None
-            self._forget_missing()
-            self._holding = [i for i in self._holding or () if i != profile_id]
-            self._settle()  # an active automatic profile was deleted: back to the main profile
-            self._write_state()
+            self._main_id, self._manual, self._holding, self._dismissed = main, manual, holding, dismissed
+            self._applied_id = active
+            self._unfinished_profile = active if before["appliedProfileId"] != active else self._unfinished_profile
+            try:
+                self._deletion_path.unlink()
+            except OSError as exc:
+                LOGGER.warning("Profile deletion cleanup pending: %s", exc)
+            self._finish_profile()
+            self.devices_revision += 1
             return deepcopy(profiles)
 
-    def clear_data(self) -> dict[str, Any]:
-        """Delete profiles, saved device settings and key assignments; the language choice stays.
+    def _reset_files(self):
+        from .cs2 import CS2Profile
+        return (self._path, self._state_path, self._desired_path, self._sync_path,
+                self._assignments_path, CS2Profile.storage_path(self._path.parent, self.mode))
 
-        Devices keep what they show now (nothing restores it later); assigned controls get
-        their own function back.
-        """
-        self.automation.clear()
-        with self._lock:
-            with self._profile_store_lock():
-                self._path.unlink(missing_ok=True)
+    def _recover_profile_reset(self):
+        # Removing the journal commits all six local stores together.
+        if self._reset_path.exists():
+            before = json.loads(self._reset_path.read_text(encoding="utf8"))
+            for path in self._reset_files():
+                if path.name not in before:
+                    path.unlink(missing_ok=True)
+                elif not path.exists() or json.loads(path.read_text(encoding="utf8")) != before[path.name]:
+                    self._save(before[path.name], path)
+            self._reset_path.unlink()
+
+    def clear_data(self) -> dict[str, Any]:
+        # Match the CS2 save lock order. Never join the GSI worker under the service lock.
+        with self.cs2.lifecycle:
+            with self._lock, self.automation._lock, self._profile_store_lock(), self._profile_store_lock(self._assignments_path):
+                self._refresh_profiles(watch_rules=False)
+                files = self._reset_files()
+                before = {p.name: json.loads(p.read_text(encoding="utf8")) for p in files if p.exists()}
+                resets = self.automation.default_requests()
+                cleanup = self.cs2.cleanup_record() if self.cs2.path.name in before else None
+                self._save(before, self._reset_path)
+                try:
+                    for path in files:
+                        if path == self._assignments_path and resets:
+                            self._save(resets, path)
+                        elif path == self.cs2.path and cleanup:
+                            self._save(cleanup, path)
+                        else:
+                            path.unlink(missing_ok=True)
+                    self._reset_path.unlink()
+                except (ApiError, OSError) as exc:
+                    self._recover_profile_reset()
+                    raise ApiError(500, "persistence_failed", "Local settings could not be cleared.") from exc
                 self._profiles = []
                 self._forget_missing()
-                self._holding, self._pending = None, set()
-            with self._profile_store_lock(self._state_path):
-                self._state_path.unlink(missing_ok=True)
-            with self._profile_store_lock(self._desired_path):
-                self._desired_path.unlink(missing_ok=True)
+                self._unfinished_profile = self._holding = self._last_creation = None
+                self._pending.clear()
+                self._profile_pending.clear()
+                self._sync_config = deepcopy(light_sync.DEFAULT)
+                self.automation.install_default_requests(resets)
+                self.cs2.prepare_clear()
+                self._configure_lights()
+                self.devices_revision += 1
+            self.cs2.finish_clear()
+        for device in resets:
+            self.automation.reapply(device, pending_only=True)
+        if self.cs2.status == "Configuration Error":
+            raise ApiError(409, "clear_cs2_pending", "Local settings were cleared. CS2 configuration cleanup is pending.")
         return {"profiles": [], "assignments": self.automation.state(), "profileState": self.profile_state()}
+
+    def _configure_lights(self):
+        if isinstance(self.provider, HardwareProvider):
+            player = getattr(self.provider.manager, "sync_player", None)
+            if player is not None:
+                seed = getattr(self.provider.manager, "seed_lighting_levels", None)
+                if seed is not None:
+                    with self._profile_store_lock(self._desired_path):
+                        seed(self._read_desired())
+                self._play_lights()
+
+    def _play_lights(self):
+        player = getattr(getattr(self.provider, "manager", None), "sync_player", None)
+        if isinstance(self.provider, HardwareProvider) and player is not None:
+            config = self._sync_config
+            if self.cs2.overlay:
+                config = {**config, "_game": self.cs2.overlay}
+            player.configure(config)
+
+    def lighting_delivery(self):
+        player = getattr(getattr(self.provider, "manager", None), "sync_player", None)
+        with self._lock:
+            result = dict(player.delivery) if player is not None else {}
+            result.update({device: "pending" for device in self._pending if device in light_sync.ZONES})
+            return result
+
+    def light_sync(self):
+        with self._lock:
+            return deepcopy(self._sync_config)
+
+    def set_light_sync(self, body, *, expected_profile=...):
+        try:
+            config = light_sync.validate(body)
+        except ValueError as exc:
+            raise ApiError(400, "invalid_light_sync", str(exc)) from exc
+        with self._lock, self._profile_store_lock():
+            self._check_profile(expected_profile)
+            self._finish_profile()
+            self._refresh_profiles()
+            profile = self._profile(self._applied_id)
+            if profile is not None:
+                self._store_profile({**profile, "lighting": deepcopy(config)})
+            else:
+                self._save(config, self._sync_path)
+            self._sync_config = deepcopy(config)
+            self._configure_lights()
+            return self.light_sync()
 
     def language(self) -> str:
         return self._language or system_language()
 
     def preferences(self) -> dict[str, Any]:
         preferences = {"language": self.language()}
+        if "mouseIdleMinutes" in self._stored_preferences:
+            preferences["mouseIdleMinutes"] = self._stored_preferences["mouseIdleMinutes"]
+        mouse_idle = self._stored_preferences.get("mouseLightIdle")
+        if type(mouse_idle) is bool:
+            preferences["mouseLightIdle"] = mouse_idle
         # Missing when the app cannot be started by Windows (simulation tests, a source checkout).
         if self._autostart is not None and self._autostart.available:
             preferences["startWithWindows"] = self._autostart.enabled()
         return preferences
 
     def update_preferences(self, body: Any) -> dict[str, Any]:
-        if not isinstance(body, dict) or not body or not set(body) <= {"language", "startWithWindows"}:
-            raise ApiError(400, "invalid_preferences", "Supply language and/or startWithWindows.")
+        if isinstance(body, dict) and set(body) == {"language", "languageSession", "languageSequence"}:
+            session, sequence = body["languageSession"], body["languageSequence"]
+            if not isinstance(session, str) or len(session) != 36 or type(sequence) is not int or sequence < 1:
+                raise ApiError(400, "invalid_preferences", "Invalid language edit.")
+            with self._lock:
+                if sequence <= self._language_sequences.get(session, 0):
+                    return self.preferences()
+                if body["language"] not in LANGUAGES:
+                    raise ApiError(400, "invalid_preferences", "Language must be tr or en.")
+                self._store_preferences({"language": body["language"]})
+                result = self.preferences()
+                self._language_sequences[session] = sequence
+                if len(self._language_sequences) > 64:
+                    del self._language_sequences[next(iter(self._language_sequences))]
+                return result
+        if not isinstance(body, dict) or not body or not set(body) <= {"language", "startWithWindows", "mouseLightIdle", "mouseIdleMinutes"}:
+            raise ApiError(400, "invalid_preferences", "Invalid preferences.")
+        if "mouseIdleMinutes" in body and (type(body["mouseIdleMinutes"]) is not int or not 1 <= body["mouseIdleMinutes"] <= 35791394):
+            raise ApiError(400, "invalid_preferences", "Invalid idle duration.")
+        if "mouseLightIdle" in body and type(body["mouseLightIdle"]) is not bool:
+            raise ApiError(400, "invalid_preferences", "mouseLightIdle must be true or false.")
         if "language" in body and body["language"] not in LANGUAGES:
             raise ApiError(400, "invalid_preferences", "Language must be tr or en.")
         if "startWithWindows" in body:
@@ -602,13 +978,34 @@ class DeviceService:
                 self._autostart.set(body["startWithWindows"])
             except OSError as exc:
                 raise ApiError(500, "autostart_failed", "The Windows startup entry could not be changed.") from exc
-        if "language" in body:
-            self._set_language(body["language"])
+        if {"language", "mouseLightIdle", "mouseIdleMinutes"} & body.keys():
+            self._store_preferences({key: body[key] for key in ("language", "mouseLightIdle", "mouseIdleMinutes") if key in body})
         return self.preferences()
 
-    def _set_language(self, language: str) -> None:
+    def bind_mouse_idle(self, configure) -> None:
+        with self._lock:
+            configure(self._stored_preferences.get("mouseLightIdle") is True, self._stored_preferences.get("mouseIdleMinutes", 30))
+            self._configure_mouse_idle = configure
+
+    def set_mouse_light_idle(self, dark: bool) -> None:
+        self.provider.manager.set_mouse_light_idle(dark)
+
+    def _store_preferences(self, changes: dict) -> None:
         with self._lock, self._profile_store_lock(self._preferences_path):
-            self._save({"language": language}, self._preferences_path)
+            previous = _saved_preferences(self._preferences_path.parent, self._preferences_path.name, strict=True)
+            updated = {**previous, **changes}
+            idle_changed = bool({"mouseLightIdle", "mouseIdleMinutes"} & changes.keys()) and self._configure_mouse_idle is not None
+            self._save(updated, self._preferences_path)
+            if idle_changed:
+                try:
+                    self._configure_mouse_idle(updated.get("mouseLightIdle") is True, updated.get("mouseIdleMinutes", 30))
+                except OSError as exc:
+                    self._save(previous, self._preferences_path)
+                    raise ApiError(500, "mouse_idle_unavailable", "Windows mouse activity could not be monitored.") from exc
+            self._stored_preferences = updated
+            language = changes.get("language")
+            if language is None:
+                return
             self._language = language
             listeners = list(self._preference_listeners)
         for listener in listeners:
@@ -632,6 +1029,8 @@ class DeviceService:
                 temporary = Path(stream.name)
                 json.dump(profiles, stream, ensure_ascii=False, indent=2, allow_nan=False)
                 stream.flush()
+                if path == self._path and stream.tell() > MAX_PROFILE_BYTES:
+                    raise ApiError(409, "profile_store_full", "Profile storage is full. Shorten a rule or remove a profile.")
                 os.fsync(stream.fileno())
             os.replace(temporary, path)
         except OSError as exc:
@@ -645,9 +1044,13 @@ class DeviceService:
             if self._closed:
                 return
             self._closed = True
-        self._stopping.set()
+            self._stopping.set()
+        self.cs2.close()
         self._recheck.set()
         self._rules_wake.set()
+        for worker in (self._restore_worker, self._rules_thread):
+            if worker is not None and worker is not threading.current_thread():
+                worker.join()
         try:
             self.automation.close()
         finally:

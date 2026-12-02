@@ -145,6 +145,8 @@ class WindowLifecycle:
         if window is None:
             self._wake.set()
             return
+        if not window.events.shown.is_set():
+            return  # A second click arrived while WebView2 was starting.
         window.show()
         window.restore()
         self._resume()

@@ -35,7 +35,7 @@ class LocalServer(ThreadingHTTPServer):
 
 def create_server(host="127.0.0.1", port=0, data_dir=None, token=None, static_dir=None, *,
                   mode="simulation", provider=None, automation_service=None, pick_file=None,
-                  autostart=None) -> ThreadingHTTPServer:
+                  autostart=None, mouse_acceleration=None) -> ThreadingHTTPServer:
     if host not in ("127.0.0.1", "localhost"):
         raise ValueError("The server must bind to IPv4 loopback.")
     if token is None:
@@ -75,7 +75,7 @@ def create_server(host="127.0.0.1", port=0, data_dir=None, token=None, static_di
             if origin and origin in self._allowed_origins():
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-UPM-Token")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-UPM-Token, X-UPM-Profile")
                 self.send_header("Access-Control-Allow-Methods", "GET, PATCH, POST, PUT, DELETE, OPTIONS")
             self.end_headers()
             if self.command != "HEAD":
@@ -162,11 +162,19 @@ def create_server(host="127.0.0.1", port=0, data_dir=None, token=None, static_di
                 parts = path.strip("/").split("/")
                 if self.command == "GET" and path == "/api/v1/health":
                     self._json(200, {"status": "ok", "mode": service.mode, "apiVersion": 1,
-                                     "devicesRevision": service.devices_revision})
+                                     "devicesRevision": service.devices_revision,
+                                     **({"cs2Enabled": True} if service.mode == "hardware" and service.cs2.settings["enabled"] else {}),
+                                     **({"lightingDelivery": service.lighting_delivery()} if service.mode == "hardware" else {})})
+                elif self.command == "GET" and path == "/api/v1/snapshot":
+                    # Read the revision first so a change during collection triggers the next refresh.
+                    with service._lock:
+                        self._json(200, {"mode": service.mode, "devicesRevision": service.devices_revision,
+                                         "lighting": service.light_sync(), "devices": service.devices(), "profiles": service.profiles(),
+                                         "profileState": service.profile_state(), "assignments": service.automation.state()})
                 elif self.command == "GET" and path == "/api/v1/devices":
                     self._json(200, {"devices": service.devices()})
                 elif self.command == "PATCH" and len(parts) == 5 and parts[:3] == ["api", "v1", "devices"] and parts[4] == "settings":
-                    self._json(200, {"device": service.update(parts[3], self._body())})
+                    self._json(200, {"device": service.update(parts[3], self._body(), expected_profile=self.headers.get("X-UPM-Profile", ...) or None)})
                 elif path == "/api/v1/profiles" and self.command == "GET":
                     self._json(200, {"profiles": service.profiles(), "profileState": service.profile_state()})
                 elif path == "/api/v1/profiles" and self.command == "POST":
@@ -181,6 +189,34 @@ def create_server(host="127.0.0.1", port=0, data_dir=None, token=None, static_di
                     self._json(200, {"profiles": service.delete_profile(parts[3]), "profileState": service.profile_state()})
                 elif self.command == "DELETE" and path == "/api/v1/data":
                     self._json(200, service.clear_data())
+                elif path == "/api/v1/mouse-acceleration" and self.command in ("GET", "PUT"):
+                    if mouse_acceleration is None:
+                        raise ApiError(409, "unavailable", "Mouse acceleration requires Windows hardware mode.")
+                    try:
+                        if self.command == "GET":
+                            enabled = mouse_acceleration.enabled()
+                        else:
+                            body = self._body()
+                            if not isinstance(body, dict) or set(body) != {"enabled"} or type(body["enabled"]) is not bool:
+                                raise ApiError(400, "invalid_body", "Supply a boolean enabled value.")
+                            enabled = mouse_acceleration.set(body["enabled"])
+                    except OSError as exc:
+                        raise ApiError(500, "mouse_acceleration_failed", "Windows mouse acceleration could not be accessed.") from exc
+                    self._json(200, {"enabled": enabled})
+                elif path == "/api/v1/cs2" and self.command in ("GET", "PUT"):
+                    self._json(200, service.cs2.view() if self.command == "GET" else service.cs2.save(self._body(128 * 1024)))
+                elif path == "/api/v1/cs2/preview" and self.command == "POST":
+                    self._json(200, service.cs2.preview(self._body(128 * 1024)))
+                elif path == "/api/v1/cs2/select" and self.command == "POST":
+                    body = self._body()
+                    if not isinstance(body, dict) or set(body) != {"active"} or type(body["active"]) is not bool:
+                        raise ApiError(400, "invalid_body", "Invalid CS2 selection.")
+                    service.cs2.select(body["active"])
+                    self._json(200, service.cs2.view())
+                elif path == "/api/v1/cs2/live" and self.command == "GET":
+                    self._json(200, service.cs2.live(int(parsed.query) if parsed.query.isdecimal() and len(parsed.query) < 12 else None))
+                elif path == "/api/v1/light-sync" and self.command in ("GET", "PUT"):
+                    self._json(200, service.light_sync() if self.command == "GET" else service.set_light_sync(self._body(), expected_profile=self.headers.get("X-UPM-Profile", ...) or None))
                 elif self.command == "GET" and path == "/api/v1/preferences":
                     self._json(200, service.preferences())
                 elif self.command == "PUT" and path == "/api/v1/preferences":

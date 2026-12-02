@@ -1,6 +1,8 @@
-import { useEffect, useState, type CSSProperties, type Dispatch, type SetStateAction } from 'react';
+import { useEffect, useState, type Dispatch, type SetStateAction } from 'react';
 import type { Assignment, AssignmentState, ActionType } from '../api';
-import type { Device, LightingEffect, LightingSpeed, Settings } from '../types';
+import { nativeEffectSeconds } from '../types';
+import type { ColorEffect, Device, DeviceColorEffect, LightingEffect, LightingSpeed, Settings } from '../types';
+import { ColorPreview, EffectPalette } from './ColorEffectPanel';
 import { Icon, type IconName } from './Icon';
 import { formatPercent, translateServerMessage, useI18n, type MessageKey } from '../i18n';
 
@@ -20,7 +22,8 @@ export function controlOf(part: string) {
   return part.startsWith('key:') ? part.slice(4) : part.startsWith('button:') ? part.slice(7) : part;
 }
 
-export function partLabel(t: ReturnType<typeof useI18n>['t'], part: string) {
+export function partLabel(t: ReturnType<typeof useI18n>['t'], part: string, kind?: Device['kind']) {
+  if (part === 'body' && kind === 'mouse') return t('part.mouseSettings');
   if (part.startsWith('zone:')) return t(`part.zone.${part.slice(5)}` as MessageKey);
   if (part.startsWith('key:')) return t('part.key', { key: part === 'key:INS' ? 'Ins' : part.slice(4) });
   if (part.startsWith('button:')) return t(`part.button.${part.slice(7)}` as MessageKey);
@@ -41,7 +44,11 @@ function Notice({ children }: { children: string }) {
   return <div className="notice">{children}</div>;
 }
 
-export function LightingPanel({ device, zone, draft, setDraft, busy, mode }: { device: Device; zone: string | null; draft: Settings; setDraft: SetDraft; busy: boolean; mode: Mode }) {
+export function LightingPanel({ device, zone, draft, setDraft, busy, mode, colorEffects, defaultEffect, onEffectsChange, synchronized }: {
+  device: Device; zone: string | null; draft: Settings; setDraft: SetDraft; busy: boolean; mode: Mode;
+  colorEffects: DeviceColorEffect[]; defaultEffect?: ColorEffect; onEffectsChange: (effects: DeviceColorEffect[]) => void;
+  synchronized: boolean;
+}) {
   const { language, t } = useI18n();
   const zones = device.limits.lightingZones ?? [];
   const zoneSupported = !!zone && zones.includes(zone);
@@ -50,28 +57,107 @@ export function LightingPanel({ device, zone, draft, setDraft, busy, mode }: { d
   if (!device.capabilities.lighting) {
     return <div className="empty-state"><Icon name="sparkles" size={34} /><h3>{t('lighting.none.title')}</h3><p>{t('lighting.none.hint')}</p></div>;
   }
-  const current = (scope === 'zone' && zone ? draft.lightingZones?.[zone] : undefined) ?? draft.lightingColor ?? '#8ce8cc';
-  const effects = device.limits.lightingEffects ?? [];
+
+  const single = !synchronized && scope === 'zone' && zoneSupported;
+  const selectedZones = single ? [zone] : zones;
+  const baseColor = (single ? draft.lightingZones?.[zone] : undefined) ?? draft.lightingColor ?? '#8ce8cc';
+  const nativeEffects = device.limits.lightingEffects ?? [];
+  const active = single ? colorEffects.find(effect => effect.zones.includes(zone))
+    : colorEffects.find(effect => effect.zones.length === zones.length);
+  const mixed = !single && !active && colorEffects.some(effect => effect.zones.length > 0);
+  const nativeMode = draft.lightingEffect ?? 'static';
+  const canUsePalette = !!defaultEffect && zones.length > 0;
+  const current = active && (synchronized || active.effect === 'static') ? active.colors[0] : baseColor;
+  const lightLevel = synchronized ? active?.brightness ?? 100 : draft.lightingBrightness ?? 100;
+  const animation = active ? ({ fade: 'breathing', cycle: 'rainbow', static: 'static' } as const)[active.effect] : nativeMode;
+  const choice = mixed ? '' : animation;
+  const seconds = nativeEffectSeconds(nativeMode, draft.lightingSpeed);
+  const palette = (active?.effect === 'static' ? undefined : active) ?? (animation !== 'static' && canUsePalette ? {
+    effect: animation === 'breathing' ? 'fade' as const : 'cycle' as const,
+    spectrum: animation === 'rainbow',
+    colors: [current],
+    seconds,
+    zones: selectedZones,
+  } : undefined);
+  const choices: LightingEffect[] = canUsePalette ? ['static', 'breathing', 'rainbow'] : nativeEffects;
+
+  function setScopedEffect(next?: ColorEffect) {
+    if (synchronized && next) {
+      onEffectsChange([{ ...next, brightness: next.brightness ?? lightLevel, zones }]);
+      return;
+    }
+    const remaining = colorEffects.map(effect => ({
+      ...effect, zones: effect.zones.filter(id => !selectedZones.includes(id)),
+    })).filter(effect => effect.zones.length > 0);
+    if (!next) {
+      if (active || mixed) onEffectsChange(remaining);
+      return;
+    }
+    const { effect, spectrum, colors, seconds } = next;
+    const same = remaining.findIndex(entry => entry.effect === effect && entry.spectrum === spectrum
+      && entry.seconds === seconds && JSON.stringify(entry.colors) === JSON.stringify(colors));
+    const target = same >= 0 ? [...selectedZones, ...remaining[same].zones] : selectedZones;
+    onEffectsChange([{ effect, spectrum, colors, seconds, zones: target }, ...remaining.filter((_, i) => i !== same)]);
+  }
+
+  function chooseEffect(effect: LightingEffect) {
+    if (effect === 'static' && (single || synchronized)) {
+      setScopedEffect({ ...active, effect: 'static', seconds: Math.max(2, active?.seconds ?? seconds), spectrum: false, colors: [current] });
+      return;
+    }
+    if (canUsePalette && effect !== 'static') {
+      const previous = palette ?? colorEffects[0];
+      setScopedEffect({
+        effect: effect === 'breathing' ? 'fade' : 'cycle',
+        spectrum: previous?.effect === 'static' ? effect === 'rainbow' : previous?.spectrum ?? effect === 'rainbow',
+        colors: previous?.colors ?? [current],
+        seconds: Math.max(effect === 'breathing' ? 2 : 0.5, previous?.seconds ?? defaultEffect.seconds),
+      });
+    } else {
+      setScopedEffect();
+      if (effect !== nativeMode) setDraft(previous => ({ ...previous, lightingEffect: effect }));
+    }
+  }
+
   function setColor(color: string) {
+    if (active && (synchronized || active.effect === 'static')) {
+      setScopedEffect({ ...active, colors: [color] });
+      return;
+    }
     setDraft(previous => {
-      if (scope === 'all' || !zone) {
+      if (!single) {
         return { ...previous, lightingColor: color, ...(zones.length ? { lightingZones: Object.fromEntries(zones.map(id => [id, color])) } : {}) };
       }
-      const filled = Object.fromEntries(zones.map(id => [id, previous.lightingZones?.[id] ?? previous.lightingColor ?? color]));
-      return { ...previous, lightingZones: { ...filled, [zone]: color } };
+      return { ...previous, lightingZones: { ...previous.lightingZones, [zone]: color } };
     });
   }
+
   return <div className="editor-stack">
-    {zoneSupported && <div className="segmented" role="group" aria-label={t('zone.scope')}>
+    {zoneSupported && !synchronized && <div className="segmented" role="group" aria-label={t('zone.scope')}>
       <button type="button" aria-pressed={scope === 'zone'} onClick={() => setScope('zone')}>{t('zone.this')}</button>
       <button type="button" aria-pressed={scope === 'all'} onClick={() => setScope('all')}>{t('zone.all')}</button>
     </div>}
-    <div className="color-preview" style={{ '--chosen-color': current } as CSSProperties}><span /><small>{t('lighting.signature')}</small><strong>{current.toUpperCase()}</strong></div>
-    <div className="color-swatches">{swatches.map(color => <button key={color} disabled={busy} aria-label={t('lighting.swatch', { color })} aria-pressed={current.toLowerCase() === color} className={current.toLowerCase() === color ? 'chosen' : ''} style={{ backgroundColor: color }} onClick={() => setColor(color)} />)}<label className="custom-color" title={t('lighting.custom')}><Icon name="plus" size={18} /><input type="color" aria-label={t('lighting.custom')} disabled={busy} value={current} onChange={event => setColor(event.target.value)} /></label></div>
-    <label className="control-label">{t('lighting.brightness')}<output>{formatPercent(language, draft.lightingBrightness ?? 0)}</output><input type="range" aria-label={t('lighting.brightness')} min="0" max="100" value={draft.lightingBrightness ?? 0} disabled={busy} onChange={event => setDraft(previous => ({ ...previous, lightingBrightness: Number(event.target.value) }))} /></label>
-    {effects.length > 1 && <div className="editor-stack compact"><span className="field-label">{t('effect.label')}</span><div className="segmented" role="group" aria-label={t('effect.label')}>{effects.map(effect => <button key={effect} type="button" disabled={busy} aria-pressed={(draft.lightingEffect ?? 'static') === effect} onClick={() => setDraft(previous => ({ ...previous, lightingEffect: effect as LightingEffect }))}>{t(`effect.${effect}` as MessageKey)}</button>)}</div></div>}
-    {draft.lightingEffect && device.limits.lightingSpeedEffects?.includes(draft.lightingEffect) && <div className="editor-stack compact"><span className="field-label">{t('speed.label')}</span><div className="segmented" role="group" aria-label={t('speed.label')}>{speeds.map(speed => <button key={speed} type="button" disabled={busy} aria-pressed={(draft.lightingSpeed ?? 'normal') === speed} onClick={() => setDraft(previous => ({ ...previous, lightingSpeed: speed }))}>{t(`speed.${speed}`)}</button>)}</div></div>}
-    {device.id === 'aerox-3' && draft.lightingEffect === 'breathing' && mode === 'hardware' && <Notice>{t('effect.softwareNote')}</Notice>}
+    {choices.length > 1 && <div className="editor-stack compact">
+      <span className="field-label">{t('effect.label')}</span>
+      <div className="segmented" role="group" aria-label={t('effect.label')}>
+        {choices.map(effect => <button key={effect} type="button" disabled={busy} aria-pressed={choice === effect}
+          onClick={() => { if (choice !== effect) chooseEffect(effect); }}>{t(`effect.${effect}`)}</button>)}
+      </div>
+      {mixed && <small>{t('colorEffect.mixed')}</small>}
+    </div>}
+    {palette && !mixed ? <EffectPalette draft={palette} onChange={setScopedEffect} busy={busy} swatches={swatches} /> : !mixed && <>
+      <ColorPreview color={current} />
+      <div className="color-swatches">{swatches.map(color => <button key={color} disabled={busy} aria-label={t('lighting.swatch', { color })} aria-pressed={current.toLowerCase() === color} className={current.toLowerCase() === color ? 'chosen' : ''} style={{ backgroundColor: color }} onClick={() => setColor(color)} />)}<label className="custom-color" title={t('lighting.custom')}><Icon name="plus" size={18} /><input type="color" aria-label={t('lighting.custom')} disabled={busy} value={current} onChange={event => setColor(event.target.value)} /></label></div>
+      {!synchronized && draft.lightingEffect && device.limits.lightingSpeedEffects?.includes(draft.lightingEffect) && <div className="editor-stack compact"><span className="field-label">{t('speed.label')}</span><div className="segmented" role="group" aria-label={t('speed.label')}>{speeds.map(speed => <button key={speed} type="button" disabled={busy} aria-pressed={(draft.lightingSpeed ?? 'normal') === speed} onClick={() => setDraft(previous => ({ ...previous, lightingSpeed: speed }))}>{t(`speed.${speed}` as MessageKey)}</button>)}</div></div>}
+      {device.id === 'aerox-3' && draft.lightingEffect === 'breathing' && mode === 'hardware' && <Notice>{t('effect.softwareNote')}</Notice>}
+    </>}
+    <label className="control-label">{t(synchronized ? 'lighting.sharedLevel' : 'lighting.deviceLevel')}<output>{formatPercent(language, lightLevel)}</output>
+      <input type="range" aria-label={t('lighting.brightness')} min="0" max="100" value={lightLevel} disabled={busy} onChange={event => {
+        const brightness = event.currentTarget.valueAsNumber;
+        if (synchronized && active) setScopedEffect({ ...active, brightness });
+        else setDraft(previous => ({ ...previous, lightingBrightness: brightness }));
+      }} /></label>
+    {synchronized && <Notice>{t('colorEffect.overridden')}</Notice>}
     {device.id === 'g733' && zones.length > 0 && <Notice>{t('lighting.headsetSides')}</Notice>}
     {device.id === 'g733' && mode === 'hardware' && <Notice>{t('lighting.g733Hint')}</Notice>}
     {acknowledgedOnly(device) && <Notice>{t('verification.acknowledged')}</Notice>}
@@ -87,8 +173,17 @@ export function GeneralPanel({ device, draft, setDraft, busy, mode }: { device: 
   const backlight = device.limits.backlightLevel;
   const fnKeys = device.telemetry?.fnKeys;
   return <div className="editor-stack">
+    {device.kind === 'mouse' && (device.capabilities.dpi && device.limits.dpi ? <label className="control-label">
+      {t('dpi.label')}<output>{draft.dpi ?? '—'} <span>DPI</span></output>
+      <input type="range" aria-label={t('dpi.label')} min={device.limits.dpi.min} max={device.limits.dpi.max}
+        step={device.limits.dpi.step} value={draft.dpi ?? device.limits.dpi.min} disabled={busy}
+        onChange={event => {
+          const dpi = event.currentTarget.valueAsNumber;
+          setDraft(previous => ({ ...previous, dpi }));
+        }} />
+      <span className="range-labels"><span>{device.limits.dpi.min} DPI</span><span>{device.limits.dpi.max} DPI</span></span>
+    </label> : <Notice>{t('dpi.unavailable')}</Notice>)}
     <div className={`battery-card ${charging ? 'charging' : ''}`}><div><span className="eyebrow">{mode === 'simulation' ? t('battery.simulated') : t('battery.device')}</span><strong>{language === 'tr' && sign}{battery ?? '—'}{language !== 'tr' && sign}</strong><span>{battery === null ? t('battery.unreadable') : charging ? t('battery.charging') : typeof millivolts === 'number' ? t('battery.voltageEstimate', { mv: millivolts }) : battery <= 20 ? t('battery.low') : t('battery.reported')}</span></div><Icon name={charging ? 'bolt' : 'battery'} size={52} /></div>
-    {device.capabilities.dpi && device.limits.dpi && <label className="control-label">{t('dpi.label')} <output>{draft.dpi ?? '—'} <span>DPI</span></output><input type="range" aria-label={t('dpi.label')} min={device.limits.dpi.min} max={device.limits.dpi.max} step={device.limits.dpi.step} value={draft.dpi ?? device.limits.dpi.min} disabled={busy} onChange={event => setDraft(previous => ({ ...previous, dpi: Number(event.target.value) }))} /><span className="range-labels"><span>{device.limits.dpi.min} DPI</span><span>{device.limits.dpi.max} DPI</span></span></label>}
     {device.capabilities.pollingRate && device.limits.pollingRates && <label>{t('polling.label')}<select value={draft.pollingRate ?? ''} disabled={busy} onChange={event => setDraft(previous => ({ ...previous, pollingRate: Number(event.target.value) }))}>{draft.pollingRate === undefined && <option value="" disabled>—</option>}{device.limits.pollingRates.map(rate => <option key={rate} value={rate}>{rate} Hz</option>)}</select></label>}
     {device.kind === 'keyboard' && (device.capabilities.backlight && backlight ? <>
       <label>{t('backlight.mode')}<select value={draft.backlightMode ?? ''} disabled={busy} onChange={event => setDraft(previous => ({ ...previous, backlightMode: event.target.value as Settings['backlightMode'] }))}>{draft.backlightMode === undefined && <option value="" disabled>—</option>}{backlightModes.map(item => <option key={item} value={item}>{t(`backlight.mode.${item}`)}</option>)}</select></label>
@@ -108,7 +203,7 @@ export function AssignmentPanel({ device, control, state, busy, onSave, onPickFi
   const saved = state?.devices[device.id]?.assignments[control] ?? { type: 'default' as ActionType };
   const [choice, setChoice] = useState<Assignment>(saved);
   useEffect(() => { setChoice(saved); }, [device.id, control, JSON.stringify(saved)]);
-  if (!assignable) return <div className="empty-state"><Icon name="keys" size={34} /><h3>{t('assign.notYetTitle')}</h3><p>{t('assign.notYet')}</p></div>;
+  if (!assignable) return <div className="empty-state"><Icon name="keys" size={34} /><h3>{t('assign.notYetTitle')}</h3><p>{t(device.id === 'aerox-3' && control === 'dpi' ? 'assign.dpiUnsupported' : 'assign.notYet')}</p></div>;
   const media = state?.media ?? [];
   const shortcuts = state?.shortcuts ?? [];
   const complete = choice.type === 'open' ? !!choice.path : choice.type === 'url' ? /^https?:\/\/\S+$/i.test(choice.url ?? '')

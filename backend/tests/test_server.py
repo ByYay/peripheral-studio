@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import Mock
 
 from backend.server import create_server
 
@@ -16,7 +17,8 @@ class ServerTests(unittest.TestCase):
         self.static.mkdir()
         (self.static / "index.html").write_text("<html>UPM</html>", encoding="utf-8")
         (self.static / "main.js").write_text("const x = 1;", encoding="utf-8")
-        self.server = create_server(data_dir=Path(self.directory.name) / "data", token="test-session", static_dir=self.static)
+        self.acceleration = Mock()
+        self.server = create_server(mouse_acceleration=self.acceleration, data_dir=Path(self.directory.name) / "data", token="test-session", static_dir=self.static)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.addCleanup(self.stop)
@@ -39,6 +41,32 @@ class ServerTests(unittest.TestCase):
         raw = response.read()
         payload = json.loads(raw) if response.getheader("Content-Type", "").startswith("application/json") else raw
         return response.status, payload, dict(response.getheaders())
+
+    def test_mouse_acceleration(self):
+        path = "/api/v1/mouse-acceleration"
+        self.acceleration.enabled.return_value = False
+        self.assertEqual(self.request("GET", path)[:2], (200, {"enabled": False}))
+        for body in ({"enabled": 1}, {}, {"enabled": False, "other": True}):
+            self.assertEqual(self.request("PUT", path, body)[0], 400)
+        self.assertEqual(self.request("PUT", path, {"enabled": True}, authenticated=False)[0], 401)
+        self.acceleration.set.assert_not_called()
+        for enabled in (True, False):
+            self.acceleration.set.return_value = enabled
+            self.assertEqual(self.request("PUT", path, {"enabled": enabled})[:2], (200, {"enabled": enabled}))
+            self.acceleration.set.assert_called_with(enabled)
+        self.acceleration.set.side_effect = OSError()
+        self.assertEqual(self.request("PUT", path, {"enabled": True})[0], 500)
+
+    def test_snapshot_covers_the_dashboard_and_requires_authentication(self):
+        path = "/api/v1/snapshot"
+        self.assertEqual(self.request("GET", path, authenticated=False)[0], 401)
+        status, snapshot, _ = self.request("GET", path)
+        self.assertEqual(status, 200)
+        self.assertEqual(snapshot["mode"], "simulation")
+        self.assertEqual(snapshot["devicesRevision"], 0)
+        self.assertEqual([d["id"] for d in snapshot["devices"]], [d["id"] for d in self.request("GET", "/api/v1/devices")[1]["devices"]])
+        self.assertEqual(snapshot["assignments"], self.request("GET", "/api/v1/assignments")[1])
+        self.assertEqual({k: snapshot[k] for k in ("profiles", "profileState")}, self.request("GET", "/api/v1/profiles")[1])
 
     def test_http_round_trip(self):
         status, health, _ = self.request("GET", "/api/v1/health")

@@ -12,6 +12,23 @@ from backend.service import DeviceService
 
 
 class ServiceTests(unittest.TestCase):
+    def test_rules_worker_restarts_when_another_instance_adds_a_rule(self):
+        editor = DeviceService(self.directory.name)
+        self.addCleanup(editor.close)
+        self.addCleanup(self.service.close)
+        rule = {"name": "Auto", "kind": "automatic", "trigger": {"type": "time", "start": "08:00", "end": "09:00"}}
+        for _ in range(2):
+            created = editor.create_profile(rule)
+            self.service.profiles()
+            thread = self.service._rules_thread
+            self.assertIsNotNone(thread)
+            editor.delete_profile(created["id"])
+            self.service.profiles()
+            self.service._rules_wake.set()
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertIsNone(self.service._rules_thread)
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -33,6 +50,35 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(changed, ["en"])
         with patch("backend.service.system_language", return_value="tr"):
             self.assertEqual(DeviceService(self.directory.name).language(), "en")
+
+    def test_mouse_idle_preference_is_preserved_by_language_changes(self):
+        configure = Mock()
+        self.service.bind_mouse_idle(configure)
+        configure.assert_called_once_with(False, 30)
+        self.assertTrue(self.service.update_preferences({"mouseLightIdle": True})["mouseLightIdle"])
+        configure.assert_called_with(True, 30)
+        self.service.update_preferences({"language": "tr"})
+        reopened = DeviceService(self.directory.name)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.preferences(), {"language": "tr", "mouseLightIdle": True})
+        with self.assertRaises(ApiError):
+            self.service.update_preferences({"mouseLightIdle": 30})
+        configure.side_effect = OSError("register failed")
+        with self.assertRaises(ApiError):
+            self.service.update_preferences({"mouseLightIdle": False})
+        self.assertTrue(self.service.preferences()["mouseLightIdle"])
+
+    def test_mouse_idle_minutes(self):
+        configure = Mock()
+        self.service.bind_mouse_idle(configure)
+        self.service.update_preferences({"mouseLightIdle": True, "mouseIdleMinutes": 5})
+        configure.assert_called_with(True, 5)
+        for invalid in [0, -1, "5", True, 1.5]:
+            with self.assertRaises(ApiError):
+                self.service.update_preferences({"mouseIdleMinutes": invalid})
+        reopened = DeviceService(self.directory.name)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.preferences()["mouseIdleMinutes"], 5)
 
     def test_invalid_or_damaged_language_preference(self):
         for body in ({"language": "de"}, {"language": ["tr"]}, {"language": "tr", "x": 1}, [], None):
@@ -118,7 +164,8 @@ class ServiceTests(unittest.TestCase):
         profile = self.service.create_profile({"name": "  Focus  "})
         self.assertEqual(profile["name"], "Focus")
         restarted = DeviceService(self.directory.name)
-        self.assertEqual(restarted.devices()[2]["settings"]["dpi"], 800)
+        self.assertEqual(restarted.profile_state()["activeProfileId"], profile["id"])
+        self.assertEqual(restarted.devices()[2]["settings"], profile["settings"]["aerox-3"])
         result = restarted.activate(profile["id"])
         self.assertEqual(result["devices"][2]["settings"]["dpi"], 1600)
         self.assertEqual(result["devices"][2]["settings"]["lightingColor"], "#123456")

@@ -9,7 +9,7 @@ from .strings import text
 
 
 LOGGER = logging.getLogger(__name__)
-ICON = Path(__file__).parent / "assets" / "upm.png"  # drawn by packaging/make_icon.py
+ICON = Path(__file__).parent / "assets" / "upm.ico"  # drawn by packaging/make_icon.py
 
 
 class BatteryAlerts:
@@ -34,6 +34,8 @@ class BatteryAlerts:
                 continue
             if level > 25:
                 self.low.discard(identity)
+            elif (device.get("telemetry") or {}).get("charging") is True:
+                self.low.discard(identity)
             elif level <= 20 and identity not in self.low:
                 now = self.clock()
                 if now - self.last_alert.get(identity, float("-inf")) >= self.cooldown:
@@ -48,7 +50,7 @@ class TrayController:
     def __init__(self, lifecycle, read_devices, *, hardware=True, read_language=lambda: "en", autostart=None):
         # Deferred imports keep policy unit tests independent of native GUI libraries.
         import pystray
-        from PIL import Image
+        from .tray_icon import WindowsTrayIcon
 
         self.lifecycle = lifecycle  # desktop.lifecycle.WindowLifecycle
         self.autostart = autostart  # desktop.autostart.Autostart
@@ -59,9 +61,8 @@ class TrayController:
         self.stopped = Event()
         self._check = Event()  # a device came back: check batteries now
         self.ready = Event()
-        image = Image.open(ICON)
-        self.icon = pystray.Icon(
-            "UnifiedPeripheralManager", image, "Unified Peripheral Manager",
+        self.icon = WindowsTrayIcon(
+            "UnifiedPeripheralManager", ICON, "Unified Peripheral Manager",
             # Callable texts are re-read whenever the native menu is rebuilt.
             menu=pystray.Menu(
                 pystray.MenuItem(lambda _: self._text("tray.show"), self.show, default=True),
@@ -105,8 +106,24 @@ class TrayController:
     def start(self):
         self.icon.run_detached(setup=self._monitor)
 
+    def set_mouse_idle(self, set_dark, minutes=30):
+        self.icon.set_mouse_idle(set_dark, minutes)
+
     def _monitor(self, icon):
-        icon.visible = True
+        while not self.stopped.is_set():
+            try:
+                icon.visible = True
+                break
+            except OSError:
+                # Explorer may not have created its notification area yet at sign-in.
+                if self.stopped.wait(1):
+                    return
+        else:
+            return
+        try:
+            icon.initialize_mouse_idle()
+        except OSError as exc:
+            LOGGER.warning("Could not start mouse inactivity monitoring: %s", exc)
         self.ready.set()
         failed = False
         while not self.stopped.is_set():

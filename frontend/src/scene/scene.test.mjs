@@ -10,7 +10,37 @@ import {
   DEVICE_ORDER, DEVICE_PARTS, HEADSET_ON_STAND as LAYOUT_HEADSET_ON_STAND, PLACEMENTS, SCENE_FOV, deskPose, deviceCorners, focusPose, isDevicePart,
   localCorners, orbitDirection, partPose, partView, projectExtents,
 } from './layout.ts';
-import { backlightLevel, brightness, effectRate, LIGHT_ZONES, lightingAmount, resolveEffect, safeColor, sampleLighting, zoneColor } from './lighting.ts';
+import { backlightLevel, breathingGain, brightness, canShowDeviceLights, effectRate, LIGHT_ZONES, lightingAmount, previewEffectZones, resolveEffect, safeColor, sampleLighting, zoneColor } from './lighting.ts';
+
+test('mouse cycle follows physical zone order in the preview for both palettes', () => {
+  for (const spectrum of [true, false]) {
+    const plan = { effect: 'cycle', zones: ['rear', 'front', 'middle'], seconds: 5, brightness: 35,
+      spectrum, colors: ['#ff0000', '#0000ff'], phase: 0 };
+    const frames = previewEffectZones('aerox-3', plan);
+    assert.deepEqual(frames.map(frame => [frame.zones[0], frame.phase + 0]), [['rear', -1], ['front', 0], ['middle', -0.5]]);
+    for (const frame of frames) assert.deepEqual({ ...frame, zones: plan.zones, phase: 0 }, plan);
+    for (const [device, unchanged] of [['g733', { ...plan, zones: ['top', 'bottom'] }],
+      ['aerox-3', { ...plan, zones: ['middle'] }], ['aerox-3', { ...plan, effect: 'fade' }]]) {
+      assert.deepEqual(previewEffectZones(device, unchanged), [unchanged]);
+    }
+  }
+});
+
+test('CS2 3D preview blends the displayed color and returns to the moving team layer', async () => {
+  const {gameFrame,keyboardPreview} = await import('../gameFrame.ts');
+  const base = {started:1,speed:1,duration:4,loop:true,brightness:100,minimum:70,maximum:100,signal:1,
+    tracks:{front:[['#0000ff',0],['#0000ff',100],['#0000ff',0]]}};
+  const event = {...base,started:2,duration:1.5,loop:false,minimum:0,tracks:{front:[['#ff00ff',100]]},
+    base,release:.35,entry:{start:2,seconds:.25,from:{front:'#0000d9'}}};
+  assert.equal(gameFrame(event,'front',2).color,'#0000ff');
+  assert.equal(gameFrame(event,'front',2.5).color,'#ff00ff');
+  assert.deepEqual(gameFrame(event,'front',3.5),gameFrame(base,'front',3.5));
+  const keyboard = keyboardPreview({...event,base:undefined,entry:undefined,tracks:{white:[['#ffffff',100]]}},
+    40,{enabled:true,inMs:250,outMs:350,teamMs:400});
+  assert.equal(gameFrame(keyboard,'white',2).level,.4);
+  assert.equal(gameFrame(keyboard,'white',2.5).level,1);
+  assert.equal(gameFrame(keyboard,'white',3.5).level,.4);
+});
 
 const finite = geometry => ['position', 'normal'].every(name => !geometry.getAttribute(name) || [...geometry.getAttribute(name).array].every(Number.isFinite));
 const box = (...geometries) => {
@@ -273,6 +303,21 @@ test('Camera framing fits the desk and every close-up inside the free area at an
   }
 });
 
+test('breathing reaches a deep trough and turns smoothly at every device speed', () => {
+  const color = new Color();
+  for (const period of [2, 4, 6]) {
+    const frames = Array.from({ length: 30 * period + 1 }, (_, i) =>
+      sampleLighting(color, '#ffffff', 0.4, 'breathing', i / 30 * (4 / period)));
+    assert.ok(Math.abs(Math.min(...frames) - 0.02) < 1e-9);
+    assert.equal(Math.max(...frames), 0.4);
+    frames.slice(1).forEach((v, i) => assert.ok(Math.abs(v - frames[i]) <= 0.016));
+  }
+  for (const turn of [-1, 0, 0.5, 1]) {
+    assert.ok(Math.abs(breathingGain(turn - 0.001) - breathingGain(turn + 0.001)) < 1e-9);
+    assert.ok(Math.abs(breathingGain(turn) - breathingGain(turn + 0.001)) < 0.0001);
+  }
+});
+
 test('lighting validates color, clamps brightness and makes zero completely dark', () => {
   assert.equal(brightness(0), 0);
   assert.equal(brightness(200), 1);
@@ -289,6 +334,18 @@ test('lighting validates color, clamps brightness and makes zero completely dark
   assert.equal(color.getHexString(), 'ff0000');
   sampleLighting(color, '#ff0000', 1, 'spectrum', 3);
   assert.notEqual(color.getHexString(), 'ff0000');
+});
+
+test('offline devices remain dark with saved settings, including a connected receiver with an unavailable device', () => {
+  for (const state of [
+    { connection: 'disconnected' }, { connection: 'unsupported' },
+    { connection: 'connected', status: { code: 'unavailable' } },
+  ]) {
+    assert.equal(canShowDeviceLights(state), false);
+    assert.equal(lightingAmount({ ...state, settings: { lightingBrightness: 100 } }), 0);
+  }
+  assert.equal(canShowDeviceLights({ connection: 'connected', status: { code: 'connected' } }), true);
+  assert.equal(canShowDeviceLights({ connection: 'simulated' }), true);
 });
 
 test('lighting safety: unacknowledged real devices stay dark; keyboard backlight is clamped and off by default', () => {

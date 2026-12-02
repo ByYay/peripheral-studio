@@ -44,6 +44,19 @@ class TrayMenuTests(unittest.TestCase):
         tray._check.set()
         worker.join(2)
         self.assertGreaterEqual(len(reads), 2)
+
+    def test_icon_registration_retries_when_explorer_is_not_ready(self):
+        tray = self.tray(Mock(available=False))
+        tray.hardware = False
+        icon = Mock()
+        from unittest.mock import PropertyMock
+        visible = PropertyMock(side_effect=[OSError("Explorer not ready"), None])
+        type(icon).visible = visible
+        tray._check.wait = lambda _: tray.stopped.set()
+        tray._monitor(icon)
+        self.assertTrue(tray.ready.is_set())
+        self.assertEqual(visible.call_count, 2)
+
     def test_item_is_hidden_when_windows_cannot_start_the_app(self):
         tray = self.tray(Mock(available=False))
         self.assertFalse(self.item(tray, "Windows ile başlat").visible)

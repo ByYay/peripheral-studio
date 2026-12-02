@@ -12,6 +12,7 @@ import webview
 from desktop import launcher
 from desktop.single_instance import SingleInstance
 
+mode = 'simulation' if '--simulation' in sys.argv[1:] else 'hardware'
 result = {'passed': False}
 create_window = webview.create_window
 lifecycles = []
@@ -26,7 +27,7 @@ class RecordedLifecycle(launcher.WindowLifecycle):
 def open_from_tray(data):
     # The app starts with only its tray icon; another launch's signal opens the window.
     time.sleep(5)
-    SingleInstance(data, 'hardware').notify_running()
+    SingleInstance(data, mode).notify_running()
 
 
 def inspect(window):
@@ -63,6 +64,6 @@ if __name__ == '__main__':
 
         threading.Thread(target=open_from_tray, args=(Path(data),), daemon=True).start()
         with patch.object(webview, 'create_window', capture), patch.object(launcher, 'WindowLifecycle', RecordedLifecycle):
-            launcher.run(data_dir=Path(data))
+            launcher.run(data_dir=Path(data), mode=mode)
     print(json.dumps(result))
     raise SystemExit(0 if result['passed'] else 1)

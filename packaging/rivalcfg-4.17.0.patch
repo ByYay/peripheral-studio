@@ -1,0 +1,43 @@
+--- a/rivalcfg/mouse.py
++++ b/rivalcfg/mouse.py
+@@ -285,11 +285,18 @@
+         else:
+             bytes_ = bytearray(helpers.merge_bytes(report_id, data))
+         if report_type == usbhid.HID_REPORT_TYPE_OUTPUT:
+-            self._hid_device.write(bytes_)
++            written = self._hid_device.write(bytes_)
+         elif report_type == usbhid.HID_REPORT_TYPE_FEATURE:
+-            self._hid_device.send_feature_report(bytes_)
++            written = self._hid_device.send_feature_report(bytes_)
+         else:
+             raise ValueError("Invalid HID report type: %2x" % report_type)
++
++        # On Windows hid_write returns the padded OutputReportByteLength, even
++        # when the caller submitted a shorter command such as a battery query.
++        padded_output = os.name == "nt" and report_type == usbhid.HID_REPORT_TYPE_OUTPUT
++        if (not isinstance(written, int) or written < len(bytes_)
++                or (written > len(bytes_) and not padded_output)):
++            raise OSError("Incomplete mouse HID report")
+ 
+         # Avoids sending multiple commands to quickly
+         if "RIVALCFG_DEBUG_NO_COMMAND_DELAY" not in os.environ:
+--- a/rivalcfg/usbhid.py
++++ b/rivalcfg/usbhid.py
+@@ -142,7 +142,7 @@
+         b'\\x02\\x00\\xaa\\xbb\\xcc'
+         """
+         self.bytes.write(struct.pack("B", HID_REPORT_TYPE_OUTPUT))
+-        self.bytes.write(data)
++        return self.bytes.write(data)
+ 
+     def send_feature_report(self, data):
+         """Simulate a feature report write to an HID device.
+@@ -161,7 +161,7 @@
+         b'\\x03\\x00\\xaa\\xbb\\xcc'
+         """
+         self.bytes.write(struct.pack("B", HID_REPORT_TYPE_FEATURE))
+-        self.bytes.write(data)
++        return self.bytes.write(data)
+ 
+     def close(self):
+         """Closes the simulated device."""

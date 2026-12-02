@@ -14,7 +14,7 @@ import { contactMaterial, createHighlight, deskMaterial, HIGHLIGHT_SLOTS, marker
 import type { FloatUniform, Highlight } from './materials';
 import { Aerox3, G733, HeadsetStand, MXKeysMini, noRaycast } from './models';
 import { createContactTexture, createDeskTexture } from './textures';
-import { resolveEffect } from './lighting';
+import { canShowDeviceLights, resolveEffect } from './lighting';
 import type { PreviewAnimation } from './lighting';
 
 export interface SceneLabels {
@@ -242,9 +242,11 @@ function CameraRig({ focusId, part, ids, insetRight, insetBottom, reducedMotion,
     const moving = stepRig(rig, Math.min(delta, 0.05), reduced.current);
     const v = rig.value, width = state.size.width, height = state.size.height;
     const freeWidth = Math.max(64, width - clamp(v[6], 0, width)), freeHeight = Math.max(64, height - clamp(v[7], 0, height));
-    camera.aspect = freeWidth / freeHeight;
-    camera.setViewOffset(freeWidth, freeHeight, 0, 0, width, height);
-    camera.updateProjectionMatrix();
+    const view = camera.view;
+    if (!view?.enabled || view.fullWidth !== freeWidth || view.fullHeight !== freeHeight
+        || view.width !== width || view.height !== height || camera.aspect !== freeWidth / freeHeight) {
+      camera.setViewOffset(freeWidth, freeHeight, 0, 0, width, height);
+    }
     const yaw = v[3] + rig.orbit.yaw + rig.parallax.x;
     const pitch = clamp(v[4] + rig.orbit.pitch + rig.parallax.y, 0.06, 1.35);
     // Pull back while the target travels (filter lag is zero at both ends, so this never jumps).
@@ -376,6 +378,7 @@ const DeviceActor = memo(function DeviceActor({
     result.frame.value.makeRotationY(placement.yaw).setPosition(...placement.position).invert();
     return result;
   }, [placement]);
+  const lightsOn = canShowDeviceLights(device);
   const effect = resolveEffect(device.settings.lightingEffect, animation, reducedMotion);
   const contact = useMemo(() => {
     const spec = CONTACT[id];
@@ -400,9 +403,9 @@ const DeviceActor = memo(function DeviceActor({
   useEffect(() => { markers.material.uniforms.uSize.value = MARKER_PX * dpr; invalidate(); }, [markers, dpr, invalidate]);
 
   const pickParts = focused && partsEnabled;
-  const markersOn = pickParts && !selectedPart && regions.length > 0;
+  const markersOn = lightsOn && pickParts && !selectedPart && regions.length > 0;
   const anim = useMemo(() => ({ lift: 0, hover: 0, hoverPart: null as string | null, sel: 0, selPart: null as string | null, selStart: 0, markers: 0, active: true }), []);
-  useEffect(() => { anim.active = true; invalidate(); }, [hovered, pickParts, selectedPart, hoverPart, markersOn, reducedMotion, anim, invalidate]);
+  useEffect(() => { anim.active = true; invalidate(); }, [lightsOn, hovered, pickParts, selectedPart, hoverPart, markersOn, reducedMotion, anim, invalidate]);
   useFrame((state, delta) => {
     if (!anim.active) return;
     const dt = Math.min(delta, 0.05), t = state.clock.elapsedTime, reduced = reducedMotion;
@@ -427,12 +430,12 @@ const DeviceActor = memo(function DeviceActor({
     const selectedLevel = anim.sel * (SELECTED_LEVEL + (pulsing ? 0.25 * Math.cos((age * Math.PI * 2) / PULSE_PERIOD) * (1 - age / PULSE_SECONDS) : 0));
     const hoverLevel = anim.hover * HOVER_LEVEL;
     // 'body' has no box: it glows with the fresnel rim, like the device hover in desk view.
-    rim.value = Math.max(anim.lift * 0.55, anim.hoverPart === 'body' ? anim.hover * 0.22 : 0, anim.selPart === 'body' ? selectedLevel * 0.5 : 0);
+    rim.value = !lightsOn ? 0 : Math.max(anim.lift * 0.55, anim.hoverPart === 'body' ? anim.hover * 0.22 : 0, anim.selPart === 'body' ? selectedLevel * 0.5 : 0);
     const hoveredRegion = anim.hoverPart === anim.selPart ? undefined : regionById(regions, anim.hoverPart);
-    writeHighlight(highlight, regionById(regions, anim.selPart), selectedLevel, hoveredRegion, hoverLevel);
+    writeHighlight(highlight, regionById(regions, anim.selPart), lightsOn ? selectedLevel : 0, hoveredRegion, lightsOn ? hoverLevel : 0);
     if (points.current) {
       const uniforms = markers.material.uniforms;
-      points.current.visible = anim.markers > 0;
+      points.current.visible = lightsOn && anim.markers > 0;
       uniforms.uFade.value = anim.markers;
       let hoverIndex = -1;
       for (let i = 0; i < regions.length; i++) if (regions[i].id === anim.hoverPart) hoverIndex = i;
@@ -483,9 +486,9 @@ const DeviceActor = memo(function DeviceActor({
     </mesh>
     {id === 'g733' && <HeadsetStand />}
     <group ref={lift}>
-      {id === 'mx-keys-mini' && <MXKeysMini backlight={backlight} rim={rim} highlight={highlight} />}
-      {id === 'g733' && <group position-y={HEADSET_ON_STAND}><G733 device={device} effect={effect} rim={rim} highlight={highlight} /></group>}
-      {id === 'aerox-3' && <Aerox3 device={device} effect={effect} rim={rim} highlight={highlight} />}
+      {id === 'mx-keys-mini' && <MXKeysMini backlight={lightsOn ? backlight : 0} rim={rim} highlight={highlight} />}
+      {id === 'g733' && <group position-y={HEADSET_ON_STAND}><G733 device={device} effect={effect} reducedMotion={reducedMotion} rim={rim} highlight={highlight} /></group>}
+      {id === 'aerox-3' && <Aerox3 device={device} effect={effect} reducedMotion={reducedMotion} rim={rim} highlight={highlight} />}
       {pickParts && <points ref={points} geometry={markers.geometry} material={markers.material} renderOrder={20} raycast={noRaycast} frustumCulled={false} />}
       {markersOn && markers.anchors.map((anchor, i) => <mesh key={i} geometry={markers.proxy} material={markers.proxyMaterial} position={anchor.position} userData={anchor.userData} visible={false} />)}
     </group>

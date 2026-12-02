@@ -17,17 +17,32 @@ import psutil
 from playwright.sync_api import sync_playwright, expect
 
 root = Path(__file__).resolve().parents[1]
-exe = root / 'dist' / 'UnifiedPeripheralManager.exe'
+exe = root / 'dist' / 'UnifiedPeripheralManager' / 'UnifiedPeripheralManager.exe'
 hardware = '--hardware' in sys.argv[1:]
 title = 'Unified Peripheral Manager' + ('' if hardware else ' — Simulation')
 mode_args = [] if hardware else ['--simulation']
 
 
-def app_windows():
+class IconIdentifier(ctypes.Structure):
+    _fields_ = [('cbSize', wintypes.DWORD), ('hWnd', wintypes.HWND), ('uID', wintypes.UINT),
+                ('guidItem', ctypes.c_byte * 16)]
+
+
+def app_windows(tray=False):
     user32 = ctypes.windll.user32
     callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     found = []
     def visit(hwnd, _):
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value != process.pid:
+            return True
+        if tray:
+            icon = IconIdentifier(cbSize=ctypes.sizeof(IconIdentifier), hWnd=hwnd)
+            rect = wintypes.RECT()
+            if ctypes.windll.shell32.Shell_NotifyIconGetRect(ctypes.byref(icon), ctypes.byref(rect)) == 0:
+                found.append(hwnd)
+            return True
         text = ctypes.create_unicode_buffer(512)
         user32.GetWindowTextW(hwnd, text, len(text))
         if text.value == title:
@@ -118,15 +133,22 @@ if __name__ == '__main__':
         # Role names and the window title below are English regardless of Windows language.
         app_data = Path(data) / 'UnifiedPeripheralManager'
         app_data.mkdir()
-        (app_data / 'preferences.json').write_text('{"language": "en"}', encoding='utf-8')
+        (app_data / ('preferences.json' if hardware else 'preferences.simulation.json')).write_text('{"language": "en"}', encoding='utf-8')
         env = dict(os.environ, LOCALAPPDATA=data,
                    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=f'--remote-debugging-port={port} --remote-debugging-address=127.0.0.1')
         process = subprocess.Popen([str(exe)] + mode_args, cwd=data, env=env)
         try:
             # The app starts in the background with only its tray icon: no window, no WebView2.
-            time.sleep(8)
+            deadline = time.monotonic() + 30
+            while process.poll() is None and not app_windows(tray=True) and time.monotonic() < deadline:
+                time.sleep(.1)
+            icons = app_windows(tray=True)
+            assert len(icons) == 1, 'Explorer must register exactly one icon on the first launch' 
             assert process.poll() is None and not app_windows() and not webviews(process), 'The app must start in the tray'
-            launch_again(env, data)
+            # The Win32 tray backend activates its default action on each left-button release.
+            from pystray._util.win32 import WM_NOTIFY, WM_LBUTTONUP
+            for _ in range(2):
+                ctypes.windll.user32.PostMessageW(icons[0], WM_NOTIFY, 0, WM_LBUTTONUP)
             with sync_playwright() as p:
                 page = connect(p, process)
                 if hardware:
@@ -138,15 +160,25 @@ if __name__ == '__main__':
                 page.get_by_role('button', name='SteelSeries Aerox 3 Wireless').click()
                 expect(page.locator('.focus-bar')).to_be_visible()
                 expect(page.locator('.settings-panel')).to_have_count(0)
-                page.get_by_role('button', name='General', exact=True).click()
+                page.get_by_role('button', name='DPI and mouse settings', exact=True).click()
+                expect(page.get_by_role('switch', name='Mouse acceleration')).to_be_disabled()
+                dpi = page.get_by_role('slider', name='Mouse sensitivity (DPI)')
+                dpi.press('Home')
+                dpi.press('ArrowRight')
+                expect(dpi).to_have_value('200')
                 page.get_by_role('combobox', name='Polling rate').select_option('500')
                 page.get_by_role('button', name='Apply', exact=True).click()
                 expect(page.locator('.status-message')).to_contain_text('Settings applied')
                 page.reload()
                 expect(page.locator('.device-card')).to_have_count(3)
                 page.get_by_role('button', name='SteelSeries Aerox 3 Wireless').click()
-                page.get_by_role('button', name='General', exact=True).click()
+                page.get_by_role('button', name='DPI and mouse settings', exact=True).click()
+                expect(dpi).to_have_value('200')
                 expect(page.get_by_role('combobox', name='Polling rate')).to_have_value('500')
+                page.keyboard.press('Escape')
+                page.get_by_role('button', name='DPI button', exact=True).click()
+                page.get_by_role('button', name='Adjust DPI', exact=True).click()
+                expect(dpi).to_have_value('200')
                 page.keyboard.press('Escape')
                 page.get_by_role('button', name='DPI button', exact=True).click()
                 page.get_by_role('radio', name='Media control').click()

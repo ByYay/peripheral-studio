@@ -20,7 +20,7 @@ a = Analysis(
     binaries=[],
     datas=datas,
     hiddenimports=['webview', 'webview.platforms.winforms', 'webview.platforms.edgechromium',
-                   'pystray._win32'],
+                   'pystray._win32', '_cffi_backend'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -31,8 +31,9 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 exe = EXE(
-    pyz, a.scripts, a.binaries, a.datas, [],
+    pyz, a.scripts, [], exclude_binaries=True,
     name='UnifiedPeripheralManager',
     debug=False, bootloader_ignore_signals=False, strip=False, upx=False,
     console=False, disable_windowed_traceback=False, icon=str(icon),
 )
+app = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="UnifiedPeripheralManager")

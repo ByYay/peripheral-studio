@@ -137,7 +137,8 @@ class ServerContractTests(unittest.TestCase):
         self.assertEqual(status, 201)
         profile_id = result["profile"]["id"]
         profile_schema = self.schema["$defs"]["Profile"]
-        self.assertEqual(set(result["profile"]), set(profile_schema["required"]))
+        self.assertEqual(set(result["profile"]), set(profile_schema["required"]) | {"lighting"})
+        self.assertIn("lighting", profile_schema["properties"])
         self.assertEqual(result["profile"]["name"], "QA profile")
         self.assertIsInstance(result["profile"]["settings"], dict)
 

@@ -49,6 +49,7 @@ class LauncherTests(unittest.TestCase):
     def native(self):
         # Never install real input hooks or a real tray icon from unit tests.
         stack = contextlib.ExitStack()
+        self.acceleration = stack.enter_context(patch.object(launcher, "MouseAcceleration")).return_value
         stack.enter_context(patch("automation.windows.WindowsAutomation", return_value=self.automation))
         stack.enter_context(patch.object(launcher, "TrayController", return_value=self.tray))
         stack.enter_context(patch.object(launcher, "WindowLifecycle", side_effect=self.make_lifecycle))
@@ -72,6 +73,7 @@ class LauncherTests(unittest.TestCase):
         kwargs = self.factory.call_args.kwargs
         pick_file = kwargs.pop("pick_file")
         self.assertIsInstance(kwargs.pop("autostart"), launcher.Autostart)
+        self.assertIs(kwargs.pop("mouse_acceleration"), self.acceleration)
         self.assertEqual(kwargs, dict(
             host="127.0.0.1", port=0, data_dir=self.root / "data",
             token="random-token", static_dir=self.root.resolve(),
@@ -115,6 +117,7 @@ class LauncherTests(unittest.TestCase):
     def test_language_change_updates_tray_and_window_title(self):
         self.server.service.language.return_value = "en"
         self.launch(mode="simulation")
+        self.assertIsNone(self.factory.call_args.kwargs["mouse_acceleration"])
         self.assertEqual(self.webview.create_window.call_args.args[0], "Unified Peripheral Manager — Simulation")
         listener = self.server.service.add_preference_listener.call_args.args[0]
         listener("tr")
@@ -179,7 +182,7 @@ class LauncherTests(unittest.TestCase):
             patch.object(launcher.importlib, "import_module", side_effect=ImportError),
         ):
             with self.assertRaisesRegex(launcher.LaunchError, "pip install"):
-                launcher.run(static_dir=self.root)
+                launcher.run(static_dir=self.root, data_dir=self.root / "isolated")
 
     def test_non_windows_rejected_without_importing_gui(self):
         with patch.object(sys, "platform", "linux"):

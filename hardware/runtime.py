@@ -7,7 +7,6 @@ by HID++ readback; Aerox 3 commands are acknowledged only (no readback).
 import importlib
 import json
 import logging
-import math
 from pathlib import Path
 import struct
 import subprocess
@@ -17,7 +16,10 @@ import time
 import copy
 from datetime import datetime, timezone
 
-from . import DPI_BUTTON_MAPPINGS, DeviceError, PeripheralAPI
+from . import AEROX_PRODUCTS, AEROX_WIRED, DPI_BUTTON_MAPPINGS, DeviceError, PeripheralAPI, hid_interfaces
+from backend.domain import merge_settings
+from backend.light_sync import breathing_gain, frame_color, mouse_cycle_phase
+from .sync_player import SyncPlayer, frame_delay
 from .hidpp import HidppReader
 
 LOGGER = logging.getLogger(__name__)
@@ -26,8 +28,7 @@ G733_HIDPP = (0x046d, 0x0afe, 0xff43, 0x0202)
 BOLT_HIDPP = (0x046d, 0xc548, 0xff00, 0x0002)
 AEROX_LIMITS = {'dpi': {'min': 100, 'max': 18000, 'step': 100}, 'pollingRates': [125, 250, 500, 1000],
                 'lightingZones': ['front', 'middle', 'rear'], 'lightingEffects': ['static', 'breathing', 'rainbow'],
-                # rivalcfg's rainbow effect has no speed; breathing is animated by the app.
-                'lightingSpeedEffects': ['breathing']}
+                'lightingSpeedEffects': ['breathing', 'rainbow']}
 # rivalcfg zone names mapped to the physical location (verified by the user on 2026-11-10).
 AEROX_ZONES = {'front': ('top_color', 'z1'), 'middle': ('middle_color', 'z2'), 'rear': ('bottom_color', 'z3')}
 # Effect period in seconds per speed; the mouse has no hardware breathing, the app animates it while running.
@@ -54,10 +55,11 @@ G733_BUTTONS = {'g1': 0x01, 'g2': 0x02}
 LIGHTING_NOT_KEPT ='The headset did not keep the requested lighting. Windows Dynamic Lighting may be controlling it.'
 KEYBOARD_ASLEEP = 'The keyboard is asleep. Press a key and try again.'
 KEY_NOT_CONFIRMED = 'The keyboard did not confirm the key assignment.'
+AEROX_STATUS_INTERVAL = 15.0
 PRESENCE_INTERVAL = 3  # seconds between checks for receivers and devices that come or go
 # The USB devices each managed device is reached through; one changing affects only its device.
-RECEIVERS = {(0x046d, 0xc548): 'mx-keys-mini', (0x046d, 0x0afe): 'g733', (0x1038, 0x1838): 'aerox-3',
-             (0x1038, 0x183A): 'aerox-3', (0x1038, 0x1878): 'aerox-3', (0x1038, 0x187A): 'aerox-3'}
+RECEIVERS = {(0x046d, 0xc548): 'mx-keys-mini', (0x046d, 0x0afe): 'g733',
+             **{(0x1038, product): 'aerox-3' for product in AEROX_PRODUCTS}}
 HEADSET_OFF = 'The headset is off or out of range. Turn it on and try again.'
 
 
@@ -70,16 +72,23 @@ def scaled_color(color, brightness):
 class HardwareManager:
     def __init__(self):
         self._lock = threading.RLock()
+        self.sync_player = SyncPlayer(self)
         self._api = PeripheralAPI()
         # Separate instance: only apply() uses it, for physically verified Aerox commands.
         self._writer = PeripheralAPI(allow_unverified_writes=True)
         self._keyboard = None
+        self._next_slot = 1
+        self._dpi_routed = False
         self._hid = None
         self._cache = None
         self._refreshed = 0
         self._led_effects = None  # per-zone {effect id: effect index}
+        self._headset_level = 100
         self._g733_lighting = None  # last verified write: settings and expected readback
         self._aerox_lighting = {'lightingColor': '#ffffff', 'lightingBrightness': 100}
+        self._mouse_output = {}  # Last colors actually sent in this connection session.
+        self.aerox_idle_dark = False
+        self._mouse_sample = None
         self._breathing = None  # (stop event, thread) of the software breathing effect
         # MX keys the app wants reported -> whether another app (e.g. Logi Options+) had diverted them
         # too and also receives their presses (None: not applied yet).
@@ -105,14 +114,16 @@ class HardwareManager:
 
     @staticmethod
     def _base(device_id, name, kind, transport):
-        return {'id': device_id, 'name': name, 'kind': kind, 'connection': transport,
+        return {'id': device_id, 'name': name, 'kind': kind, 'connection': transport, 'transport': transport,
                 'batteryPercent': None, 'charging': None, 'settings': {}, 'limits': {},
                 'capabilities': {'lighting': False, 'dpi': False, 'pollingRate': False, 'backlight': False},
                 'status': 'connected', 'source': 'hardware',
                 'observedAt': datetime.now(timezone.utc).isoformat()}
 
-    def _open(self, hid, key):
-        for interface in hid.enumerate():
+    def _open(self, hid, key, interfaces=None):
+        if interfaces is None:
+            interfaces = hid_interfaces(hid)
+        for interface in interfaces:
             if (interface['vendor_id'], interface['product_id'], interface.get('usage_page'), interface.get('usage')) == key:
                 handle = hid.device()
                 try:
@@ -126,13 +137,17 @@ class HardwareManager:
     def _scan(self):
         with self._lock:
             hid = self._load()
-            interfaces = hid.enumerate()
+            interfaces = hid_interfaces(hid)
             result = []
             deadline = time.monotonic() + 5
-            if any(d['vendor_id'] == 0x1038 and d['product_id'] in (0x1838,0x183a,0x1878,0x187a) for d in interfaces):
-                device = self._base('aerox-3', 'SteelSeries Aerox 3 Wireless', 'mouse', 'wireless')
+            mouse_paths = frozenset(d['path'] for d in interfaces if RECEIVERS.get((d['vendor_id'], d['product_id'])) == 'aerox-3')
+            if not mouse_paths:
+                self._mouse_sample = None
+            if mouse_paths:
+                wired = any(i['vendor_id'] == 0x1038 and i['product_id'] in AEROX_WIRED for i in interfaces)
+                device = self._base('aerox-3', 'SteelSeries Aerox 3 Wireless', 'mouse', 'wired' if wired else 'wireless')
                 try:
-                    battery = self._api.status('aerox-3')
+                    battery = self._mouse_status(mouse_paths)
                     device.update(batteryPercent=battery['battery_percent'], charging=battery['charging'])
                     if battery['battery_percent'] is None:
                         device.update(status='unavailable', error='Mouse battery unavailable; receiver detected')
@@ -158,10 +173,12 @@ class HardwareManager:
                 handle = hid.device()
                 try:
                     handle.open_path(interface['path'])
-                    slots = [self._keyboard] if self._keyboard else list(range(1, 7))
+                    slots = ([self._keyboard] if self._keyboard else
+                             [1 + (self._next_slot - 1 + offset) % 6 for offset in range(6)])
                     for slot in slots:
                         if time.monotonic() >= deadline:
                             break
+                        self._next_slot = slot % 6 + 1
                         try:
                             reader = HidppReader(handle, slot)
                             try:
@@ -223,7 +240,7 @@ class HardwareManager:
                     device['error'] = error or 'Device not responding or not detected'
                 else:
                     device['connection'] = 'connected'
-                device['telemetry'] = {'transport':'wireless', 'charging':device.pop('charging'),
+                device['telemetry'] = {'transport':device.pop('transport', 'wireless'), 'charging':device.pop('charging'),
                                        'source':device.pop('source'), 'observedAt':device.pop('observedAt')}
                 millivolts = device.pop('batteryMillivolts', None)
                 if millivolts is not None:
@@ -262,6 +279,7 @@ class HardwareManager:
             device.update(batteryPercent=level, charging=charging, batteryMillivolts=millivolts)
             try:
                 device['settings'] = self._read_g733_lighting(reader)
+                self._headset_level = device['settings'].get('lightingBrightness', self._headset_level)
                 device['capabilities']['lighting'] = True
                 device['writeVerification'] = 'readback'
                 if len(self._led_effects) == len(G733_ZONES):
@@ -324,9 +342,13 @@ class HardwareManager:
         milliseconds = int.from_bytes(period, 'big')
         return {'lightingSpeed': name for name, seconds in periods.items() if int(seconds * 1000) == milliseconds}
 
-    def _read_g733_lighting(self, reader):
+    def _read_g733_lighting(self, reader, states=None):
         index, zones = self._led_zones(reader)
-        states = self._led_states(reader, index, zones)
+        if states is None:
+            states = self._led_states(reader, index, zones)
+            for name in self.sync_player.owned_headset:
+                zone = G733_ZONES[name]
+                states[zone] = self.sync_player.headset_base[zone]
         last = self._g733_lighting
         if last and [state[:len(expected)] for state, expected in zip(states, last['states'])] == last['states']:
             return copy.deepcopy(last['settings'])
@@ -390,7 +412,9 @@ class HardwareManager:
             device['batteryPercent'] = level
 
     def forget_readings(self):
-        self._cache = None  # the next enumerate_devices() scans again
+        with self._lock:
+            self._cache = None
+            self._mouse_sample = None
 
     def read(self, device_id):
         for device in self.enumerate_devices():
@@ -417,25 +441,90 @@ class HardwareManager:
     def _apply_aerox(self, settings):
         lighting_keys = {'lightingColor', 'lightingBrightness', 'lightingZones', 'lightingEffect', 'lightingSpeed'}
         self._require(settings, {'dpi', 'pollingRate'} | lighting_keys)
+        receipts = []
         if 'dpi' in settings:
-            self._writer.set_setting('aerox-3', 'dpi', settings['dpi'])
+            receipts.append(self._writer.set_setting('aerox-3', 'dpi', settings['dpi']))
         if 'pollingRate' in settings:
-            self._writer.set_setting('aerox-3', 'polling_rate', settings['pollingRate'])
+            receipts.append(self._writer.set_setting('aerox-3', 'polling_rate', settings['pollingRate']))
         if lighting_keys & set(settings):
-            lighting = {**self._aerox_lighting, **{key: settings[key] for key in lighting_keys if key in settings}}
-            self._stop_breathing()
-            effect = lighting.get('lightingEffect', 'static')
-            if effect == 'rainbow':
-                self._writer.set_setting('aerox-3', 'rainbow_effect')
-            else:
-                # Setting a color also ends the mouse's own rainbow effect.
-                for zone, color in self._aerox_colors(lighting).items():
-                    self._writer.set_setting('aerox-3', AEROX_ZONES[zone][0], color)
-                if effect == 'breathing':
-                    self._start_breathing(lighting)
+            patch = {key: settings[key] for key in lighting_keys if key in settings}
+            lighting = merge_settings(self._aerox_lighting, patch)
+            selected = patch['lightingZones'].keys() if patch.keys() == {'lightingZones'} else None
+            if not self.aerox_idle_dark:
+                receipts.extend(self._render_aerox_lighting(lighting, selected))
             self._aerox_lighting = lighting
         # Transport acknowledgement only: the mouse cannot report settings back.
-        return {'settings': dict(settings), 'verification': 'acknowledged'}
+        verification = 'acknowledged'
+        if self.aerox_idle_dark and lighting_keys.intersection(settings):
+            verification = 'pending'
+        elif any(receipt.get('status') == 'sent' for receipt in receipts):
+            verification = 'sent'
+        return {'settings': dict(settings), 'verification': verification}
+
+    def seed_lighting_levels(self, settings):
+        """Use saved limits before starting overlays, including when devices are asleep."""
+        with self._lock:
+            mouse = settings.get("aerox-3", {})
+            saved = {key: value for key, value in mouse.items() if key.startswith("lighting")}
+            if saved:
+                self._aerox_lighting = {'lightingColor': '#ffffff', 'lightingBrightness': 100, **saved}
+            level = settings.get("g733", {}).get("lightingBrightness")
+            if level is not None:
+                self._headset_level = level
+
+    def lighting_brightness(self, device):
+        if device == "aerox-3":
+            return self._aerox_lighting["lightingBrightness"]
+        return self._headset_level
+
+    def _render_aerox_lighting(self, lighting, selected=None):
+        self._stop_breathing()
+        effect = lighting.get('lightingEffect', 'static')
+        synced = self.sync_player.selected('aerox-3')
+        old_frames = self.sync_player.last_frames.get('aerox-3',{}).copy()
+        self.sync_player.release('aerox-3')
+        self.sync_player.retry.pop('aerox-3', None)
+        receipts = []
+        animated = effect in ('breathing', 'rainbow') and len(synced) < len(AEROX_ZONES)
+        colors = (self._aerox_animation_frame(lighting, time.monotonic()) if animated
+                  else self._aerox_colors(lighting))
+        now, monotonic = time.time(), time.monotonic()
+        game_frames = {}
+        for plan in self.sync_player.plans.get('aerox-3', ()):
+            effective = {'brightness': lighting['lightingBrightness'], **plan}
+            offset = plan.get('game', {}).get('clockOffset')
+            zones = tuple(plan['zones'])
+            color = frame_color(effective,monotonic + offset if offset is not None else now)
+            if offset is not None:
+                last = old_frames.get(zones,(self._mouse_output.get(zones[0]),0))[0]
+                color = self.sync_player.game_output('aerox-3',zones,effective,color,last,monotonic)
+                game_frames[zones] = (color,monotonic)
+            colors.update(dict.fromkeys(zones,color))
+        for zone, color in colors.items():
+            if selected is not None and zone not in selected:
+                continue
+            receipts.append(self._writer.set_setting('aerox-3', AEROX_ZONES[zone][0], color))
+            self._mouse_output[zone] = color
+        if game_frames:
+            self.sync_player.last_frames["aerox-3"] = game_frames
+        if animated and not synced and lighting['lightingBrightness']:
+            self._start_breathing(lighting)
+        return receipts
+
+    def set_mouse_light_idle(self, dark):
+        with self._lock:
+            self.aerox_idle_dark = dark
+            if dark:
+                self._stop_breathing()
+                self.sync_player.release('aerox-3')
+                self._load()
+                with self._writer.color_session('aerox-3') as set_color:
+                    for zone, (_, command) in AEROX_ZONES.items():
+                        set_color(command, '#000000')
+                        self._mouse_output[zone] = '#000000'
+            else:
+                self._load()
+                self._render_aerox_lighting(self._aerox_lighting)
 
     @staticmethod
     def _aerox_colors(lighting, factor=1.0):
@@ -443,24 +532,36 @@ class HardwareManager:
         return {zone: '#' + scaled_color(zones.get(zone, lighting['lightingColor']), lighting['lightingBrightness'] * factor).hex()
                 for zone in AEROX_ZONES}
 
+    def _aerox_animation_frame(self, lighting, now):
+        speed = lighting.get('lightingSpeed', 'normal')
+        if lighting.get('lightingEffect') == 'rainbow':
+            cycle = dict(effect='cycle', spectrum=True, seconds=CYCLE_PERIODS[speed] / 6,
+                         brightness=lighting['lightingBrightness'])
+            return {zone: frame_color(dict(cycle, phase=mouse_cycle_phase(zone)), now)
+                    for zone in AEROX_ZONES}
+        return self._aerox_colors(lighting, breathing_gain(now / BREATHING_PERIODS[speed]))
+
     def _start_breathing(self, lighting):
         stop = threading.Event()
-        period = BREATHING_PERIODS[lighting.get('lightingSpeed', 'normal')]
 
         def run():
             while not stop.is_set():
                 try:
                     with self._writer.color_session('aerox-3') as set_color:
+                        previous = {}
                         while not stop.is_set():
                             started = time.monotonic()
-                            phase = (started % period) / period
-                            factor = 0.08 + 0.92 * (0.5 - 0.5 * math.cos(2 * math.pi * phase))
-                            for zone, color in self._aerox_colors(lighting, factor).items():
-                                set_color(AEROX_ZONES[zone][1], color)
-                            # ~20 frames/s: three zone commands take about 48 ms.
-                            stop.wait(max(0.0, 0.05 - (time.monotonic() - started)))
+                            colors = self._aerox_animation_frame(lighting, started)
+                            for zone, color in colors.items():
+                                if stop.is_set():
+                                    return
+                                if previous.get(zone) != color:
+                                    set_color(AEROX_ZONES[zone][1], color)
+                                    previous[zone] = color
+                                    self._mouse_output[zone] = color
+                            stop.wait(frame_delay(started))
                 except (OSError, ValueError, RuntimeError):
-                    stop.wait(2)  # Mouse asleep or out of range: retry quietly.
+                    stop.wait(AEROX_STATUS_INTERVAL)  # Let an unresponsive receiver recover.
                 except Exception:
                     LOGGER.exception("Breathing effect failed; it starts again")
                     stop.wait(10)
@@ -483,6 +584,7 @@ class HardwareManager:
         with self._lock:
             self._load()
             self._writer.set_setting('aerox-3', 'buttons_mapping', DPI_BUTTON_MAPPINGS[mode])
+            self._dpi_routed = mode == 'action'
 
     def _apply_g733(self, settings):
         keys = ('lightingColor', 'lightingBrightness', 'lightingZones', 'lightingEffect', 'lightingSpeed')
@@ -493,25 +595,49 @@ class HardwareManager:
             index, zones = self._led_zones(reader)
             if len(zones) != len(G733_ZONES):
                 raise DeviceError('unsupported_setting')
-            target = {'lightingColor': '#ffffff', 'lightingBrightness': 100, 'lightingEffect': 'static',
-                      **self._read_g733_lighting(reader), **settings}
-            if 'lightingColor' in settings and 'lightingZones' not in settings:
-                target.pop('lightingZones', None)  # one color for both lights
-            expected = [self._g733_zone_state(target, name, zones[zone])
-                        for name, zone in sorted(G733_ZONES.items(), key=lambda item: item[1])]
-            for zone, state in enumerate(expected):
-                # setZoneEffect without the persistence flag: kept until the headset powers off.
-                reader.query(index, 0x30, bytes([zone]) + state)
-            time.sleep(0.15)  # Let a competing lighting controller show itself in the readback.
-            observed = self._led_states(reader, index, zones)
+            player = self.sync_player
+            live = self._led_states(reader, index, zones)
+            expected = list(live)
+            for name in player.owned_headset:
+                zone = G733_ZONES[name]
+                expected[zone] = player.headset_base[zone]
+            known = self._read_g733_lighting(reader, expected)
+            target = merge_settings({'lightingColor': '#ffffff', 'lightingBrightness': self._headset_level,
+                                     'lightingEffect': 'static', **known}, settings)
+            changed = settings['lightingZones'] if settings.keys() == {'lightingZones'} else G733_ZONES
+            owned = player.owned_headset | set(player.selected("g733"))
+            direct = {}
+            for name in sorted(changed, key=G733_ZONES.get):
+                zone = G733_ZONES[name]
+                command = self._g733_zone_state(target, name, zones[zone])
+                expected[zone] = command.ljust(11, b'\0')
+                if name not in owned:
+                    direct[zone] = command
+            if owned:
+                # Save native targets for release without briefly exposing them under an overlay.
+                player.remember_headset(expected, owned)
+            for zone, command in direct.items():
+                reader.query(index, 0x30, bytes([zone]) + command)
+            if direct:
+                time.sleep(0.15)
+                observed = self._led_states(reader, index, zones)
+                if any(not observed[z].startswith(cmd) for z, cmd in direct.items()):
+                    self._g733_lighting = None
+                    raise DeviceError(LIGHTING_NOT_KEPT)
         finally:
             handle.close()
-        if [state[:len(wanted)] for state, wanted in zip(observed, expected)] != expected:
-            self._g733_lighting = None
-            raise DeviceError(LIGHTING_NOT_KEPT)
-        applied = {key: copy.deepcopy(target[key]) for key in keys if key in target}
+        applied = target if known or set(changed) == set(G733_ZONES) else merge_settings(known, settings)
+        self._headset_level = target["lightingBrightness"]
         self._g733_lighting = {'settings': applied, 'states': expected}
-        return {'settings': copy.deepcopy(applied)}
+        if owned:
+            player.last_frames.pop('g733', None)
+            player.wake.set()
+        result = {'settings': copy.deepcopy(applied)}
+        if owned.intersection(changed):
+            result['verification'] = 'pending'
+        return result
+
+
     def _apply_backlight(self, settings):
         self._require(settings, {'backlightMode', 'backlightLevel'})
         if self._keyboard is None:
@@ -567,34 +693,42 @@ class HardwareManager:
         # setCidReporting: cid, flags (bit0 diverted, bit1 "diverted is valid"), remap 0 = keep.
         reader.query(index, 0x30, struct.pack('!HBH', MX_KEY_CIDS[control], 0x03 if diverted else 0x02, 0))
 
-    def _reconcile(self, reader, index):
-        """Bring the keyboard's diversion flags in line with the wanted and released keys."""
-        for control, before in list(self._wanted.items()):
-            diverted = self._reporting(reader, index, control)
-            if before is None:
-                self._wanted[control] = diverted
-            if not diverted:
-                self._set_reporting(reader, index, control, True)
-                if not self._reporting(reader, index, control):
-                    raise DeviceError(KEY_NOT_CONFIRMED)
-        for control in list(self._released):
-            self._set_reporting(reader, index, control, False)
-            if self._reporting(reader, index, control):
-                raise DeviceError(KEY_NOT_CONFIRMED)
-            self._released.discard(control)
+    def _reconcile(self, reader, index, only=None):
+        """One failed control must not prevent independent updates or releases."""
+        failure = None
+        for control in ([only] if only else [*self._wanted, *self._released]):
+            try:
+                if control in self._wanted:
+                    diverted = self._reporting(reader, index, control)
+                    if self._wanted[control] is None:
+                        self._wanted[control] = diverted
+                    if diverted:
+                        continue
+                    self._set_reporting(reader, index, control, True)
+                    if not self._reporting(reader, index, control):
+                        raise DeviceError(KEY_NOT_CONFIRMED)
+                elif control in self._released:
+                    self._set_reporting(reader, index, control, False)
+                    if self._reporting(reader, index, control):
+                        raise DeviceError(KEY_NOT_CONFIRMED)
+                    self._released.remove(control)
+            except (DeviceError, OSError) as exc:
+                failure = exc
+        if failure is not None:
+            raise failure
 
-    def _sync_keys(self, seconds):
+    def _sync_keys(self, seconds, only=None):
         handle = self._open(self._load(), BOLT_HIDPP)
         try:
             reader = HidppReader(handle, self._keyboard)
             index = self._awake(lambda: reader.feature(REPROG_CONTROLS), seconds)
             if not index:
                 raise DeviceError('unsupported_setting')
-            self._reconcile(reader, index)
+            self._reconcile(reader, index, only)
         finally:
             handle.close()
 
-    def set_key_diversion(self, control, diverted, wait=True):
+    def set_key_diversion(self, control, diverted, wait=True, *, force=False):
         """Report an MX Keys key to the app (temporary HID++ diversion) or give it back.
 
         With wait, a sleeping keyboard is an error and nothing changes; without it
@@ -606,29 +740,37 @@ class HardwareManager:
             self._load()
             if self._keyboard is None:
                 self.enumerate_devices()  # finds the keyboard's receiver slot
-            if (control in self._wanted) == diverted and (not diverted or self._wanted[control] is not None):
+            if not force and (control in self._wanted) == diverted and (not diverted or self._wanted[control] is not None):
                 return  # Already applied; the listener keeps it applied.
+            was_released = control in self._released
             was_wanted, before = control in self._wanted, self._wanted.get(control)
             if diverted:
                 self._wanted[control] = None
                 self._released.discard(control)
-            elif self._wanted.pop(control) is not None:
+            elif self._wanted.pop(control, None) is not None or force:
                 # Back to the keyboard's own function, even for keys another app had diverted:
                 # whether it still runs is unknown, and a diverted key without a listener is dead.
                 self._released.add(control)
             try:
                 if self._keyboard is None:
                     raise DeviceError('device_disconnected')
-                self._sync_keys(3 if wait else 0)
-            except (OSError, DeviceError):
+                self._sync_keys(3 if wait else 0, control)
+            except (OSError, DeviceError) as exc:
                 if wait:
-                    self._wanted.pop(control, None)
+                    observed = self._wanted.pop(control, None)
                     self._released.discard(control)
                     if was_wanted:
                         self._wanted[control] = before
+                    elif was_released or observed is False:
+                        # The write may have succeeded even when its readback timed out.
+                        self._released.add(control)
+                    if self._wanted or self._released:
+                        self._start_listener()
+                    if control in self._released:
+                        exc.restore_default = True
                     raise
             self._cache = None  # The next read reports keys shared with another app.
-            if self._wanted:
+            if self._wanted or self._released:
                 self._start_listener()
 
     def watch_presence(self, on_change):
@@ -642,22 +784,37 @@ class HardwareManager:
             thread.start()
 
     def _presence_state(self):
-        receivers = frozenset((d['vendor_id'], d['product_id'], d['path']) for d in self._load().enumerate()
+        interfaces = hid_interfaces(self._load())
+        receivers = frozenset((d['vendor_id'], d['product_id'], d['path']) for d in interfaces
                               if (d['vendor_id'], d['product_id']) in RECEIVERS)
         with self._lock:
-            mouse = any(vendor == 0x1038 for vendor, _, _ in receivers) and self._mouse_responds()
-            headset = any(product == 0x0afe for _, product, _ in receivers) and self._headset_responds()
+            mouse_paths = frozenset(path for vendor, _, path in receivers if vendor == 0x1038)
+            if not mouse_paths:
+                self._mouse_sample = None
+            mouse = bool(mouse_paths) and self._mouse_responds(mouse_paths)
+            headset = any(product == 0x0afe for _, product, _ in receivers) and self._headset_responds(interfaces)
         return receivers, mouse, headset
 
-    def _mouse_responds(self):
+    def _mouse_status(self, paths):
+        # Called under the manager lock by both discovery paths. A cable change bypasses the cache.
+        if self._mouse_sample is not None:
+            previous_paths, expires, battery = self._mouse_sample
+            if paths == previous_paths and time.monotonic() < expires:
+                return battery
+        battery = self._api.status('aerox-3')
+        interval = AEROX_STATUS_INTERVAL if battery['battery_percent'] is not None else PRESENCE_INTERVAL
+        self._mouse_sample = (paths, time.monotonic() + interval, battery)
+        return battery
+
+    def _mouse_responds(self, paths):
         try:
-            return self._api.status('aerox-3')['battery_percent'] is not None
+            return self._mouse_status(paths)['battery_percent'] is not None
         except (OSError, ValueError, DeviceError):
             return False
 
-    def _headset_responds(self):
+    def _headset_responds(self, interfaces):
         try:
-            handle = self._open(self._hid, G733_HIDPP)
+            handle = self._open(self._hid, G733_HIDPP, interfaces)
         except (OSError, DeviceError):
             return False
         try:
@@ -686,6 +843,20 @@ class HardwareManager:
                     changed.add('g733')
                 if changed:
                     self._cache = None
+                    with self._lock:
+                        for device in changed.intersection(('aerox-3','g733')):
+                            self.sync_player.release(device)
+                            self.sync_player.retry.pop(device,None)
+                            if device == 'aerox-3':
+                                self._mouse_output.clear()
+                        self.sync_player.wake.set()
+                    if 'aerox-3' in changed and state[1]:
+                        try:
+                            with self._lock:
+                                if self.aerox_idle_dark:
+                                    self.set_mouse_light_idle(True)
+                        except (OSError, ValueError, DeviceError) as exc:
+                            LOGGER.debug("Could not reapply idle lighting after reconnect: %s", exc)
                     try:
                         on_change(changed)
                     except Exception:
@@ -788,7 +959,7 @@ class HardwareManager:
         reader.query(index, 0x20, bytes([1 if enabled else 0]))
         return index
 
-    def set_headset_button(self, control, captured, wait=True):
+    def set_headset_button(self, control, captured, wait=True, *, force=False):
         """Report a G733 button to the app (GKEY software control) or give it back.
 
         The headset switches both buttons together: while either one is captured, neither runs
@@ -800,7 +971,7 @@ class HardwareManager:
             raise ValueError('unsupported button')
         with self._lock:
             wanted = self._buttons | {control} if captured else self._buttons - {control}
-            if bool(wanted) != bool(self._buttons):
+            if force or bool(wanted) != bool(self._buttons):
                 try:
                     handle = self._open(self._load(), G733_HIDPP)
                     try:
@@ -863,6 +1034,12 @@ class HardwareManager:
                     handle.close()
 
     def close(self):
+        if self._dpi_routed:
+            try:
+                self.set_aerox_dpi_button('dpi')
+            except (OSError, DeviceError):
+                LOGGER.warning("Could not release mouse DPI routing on exit")
+        self.sync_player.close()
         if self._presence is not None:
             self._presence[0].set()
             self._presence[1].join(3)
