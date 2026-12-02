@@ -2,7 +2,7 @@
 
 <img src="desktop/assets/upm.png" width="96" alt="Unified Peripheral Manager icon" />
 
-# Unified Peripheral Manager
+# Peripheral Studio
 
 **One lightweight tray app with an interactive 3D desk for your keyboard, headset and mouse.**<br/>
 Lighting, DPI, key assignments, automatic profiles and battery alerts for the Logitech MX Keys Mini,
@@ -17,6 +17,7 @@ Logitech G733 and SteelSeries Aerox 3 Wireless, without running three vendor sui
 
 [Features](#-features) ·
 [Supported devices](#-supported-devices) ·
+[Lighting](#lighting-and-idle-behavior) · [Counter-Strike 2](#counter-strike-2) ·
 [Screenshots](#-screenshots) ·
 [Getting started](#-getting-started) ·
 [Architecture](#-architecture) ·
@@ -36,11 +37,11 @@ Logitech G733 and SteelSeries Aerox 3 Wireless, without running three vendor sui
 |---|---|
 | 🖥️ **Interactive 3D desk** | Procedurally modelled devices on a desk. Click a device and the camera flies to it; click a light zone, key or button to open its settings. The 3D lighting follows the device settings. |
 | 🌈 **Lighting** | Per-zone colors (2 on the headset, 3 on the mouse), brightness, static / breathing / color-cycle effects with slow, normal or fast speed where the device supports it. Keyboard backlight off, automatic or manual (levels 0–7). |
-| 🎯 **Mouse performance** | DPI from 100 to 18,000 in steps of 100 and polling rate of 125, 250, 500 or 1000 Hz. |
-| ⌨️ **Key and button assignments** | MX Keys F4–F12 and Ins, the G733 microphone and power buttons, and the Aerox DPI button can open a file or program, open a website in your default browser, control media, send a shortcut, do nothing, or keep their original function. |
+| 🎯 **Mouse performance** | DPI from 100 to 18,000 in steps of 100 and polling rate of 125, 250, 500 or 1000 Hz. The pointer acceleration control changes the Windows pointer setting system-wide. |
+| ⌨️ **Key and button assignments** | MX Keys F4–F12 and Ins and the G733 microphone and power buttons can open a file or program, open a website in your default browser, control media, send a shortcut, do nothing, or keep their original function. |
 | 🗂️ **Main and automatic profiles** | One main profile is always chosen. Automatic profiles apply during a time range (for example 22:00–07:00) or while a program runs (for example `game.exe`), and the chosen main profile returns when no rule holds. |
-| 🔋 **Battery monitoring** | Live battery levels and charging state, with a tray notification when a device drops to 20% or below. |
-| ♻️ **Settings that stick** | The headset and mouse forget their settings when they power off. The app re-applies them within seconds when a device comes back, wakes up, is plugged into its cable, or the computer resumes from sleep. |
+| 🔋 **Battery monitoring** | Live battery levels and charging state, with low-battery alerts at 20% or below while discharging. |
+| ♻️ **Settings that stick** | Saved targets are reapplied after reconnection. The interface can report pending or failed delivery separately from saving the profile. |
 | 🪶 **Tray first, light on resources** | Starts in the notification area without a window. The 3D window opens on a click and is fully released when closed. Optional start with Windows, single instance, local logs and crash recovery. |
 | 🌍 **English and Turkish** | The whole interface, tray menu and notifications follow the language you pick. |
 
@@ -50,12 +51,36 @@ Logitech G733 and SteelSeries Aerox 3 Wireless, without running three vendor sui
 |---|---|---|---|---|---|
 | **Logitech MX Keys Mini** | Logi Bolt receiver (HID++ 2.0) | ✅ | Backlight off / auto / manual 0–7 | – | F4–F12, Ins |
 | **Logitech G733** | Lightspeed receiver (HID++ 2.0) | ✅ estimated from voltage | 2 zones · static, breathing, color cycle · speed | – | Microphone button, short press of power |
-| **SteelSeries Aerox 3 Wireless** | 2.4 GHz dongle or USB cable ([rivalcfg](https://github.com/flozz/rivalcfg)) | ✅ | 3 zones · static, breathing, rainbow | DPI, polling rate | DPI button |
+| **SteelSeries Aerox 3 Wireless** | 2.4 GHz dongle or USB cable ([rivalcfg](https://github.com/flozz/rivalcfg)) | ✅ | 3 zones · static, breathing, rainbow | DPI, polling rate | Hardware DPI button remapping unavailable |
 
 > [!NOTE]
-> Only settings that were verified on physical devices can be written; everything else stays read-only.
-> Bluetooth connections are not supported. The headset and keyboard confirm settings by reading them back;
-> the mouse cannot report its settings, so the app shows the values it last sent.
+> Bluetooth is outside the supported connection paths. The Logitech drivers can read back supported settings. Aerox settings are write-only. A complete wired write means the command was sent; a wireless receiver also needs to reply. Neither confirms the final LED color or DPI by readback.
+
+## Lighting and idle behavior
+
+Click a light on the 3D device and choose **This light** or **All lights**. Color and animation follow that selection. The brightness slider applies to the whole device, including animated regions. At 0% the device stays dark.
+
+- **Breathing** fades between 5% and 100% of the selected brightness on software-driven effects. The G733's built-in breathing waveform is controlled by its firmware.
+- **Color cycle** can use the full spectrum or a palette of at least two distinct colors. On the Aerox, the wave travels across the three physical regions of the U-shaped strip.
+- **Light synchronization** is optional and off by default. Enable it in Settings to share lighting edits between the mouse and headset. Turning it off restores their individual settings. An offline device can receive its current settings after reconnecting.
+- **Idle lighting** can turn off the mouse lights after a configurable number of minutes without mouse activity. The default interval is 30 minutes. Mouse activity restores the current lighting. The 3D preview keeps displaying the selected effect during idle blanking.
+
+## Counter-Strike 2
+
+Open **Profiles → Counter-Strike 2**. In hardware mode, enabling the integration locates CS2 through Steam and installs `gamestate_integration_peripheral_studio.cfg` in the game's `game/csgo/cfg` directory. Start or restart CS2 so it loads the file. The status in Profiles shows whether the app is waiting, connected, disconnected, or encountering a configuration or port error.
+
+| Default RGB event | Appearance | Duration |
+|---|---|---|
+| CT / T | Blue / orange across all zones, breathing at 70–100% | 4-second repeating cycle |
+| Kill | Magenta wave | 1.5 seconds |
+| Death | Red fade in and out | 2 seconds |
+| ACE | Seven-color rainbow wave | 5 seconds |
+| Round won / lost | Green victory wave / red breathing | 3 seconds |
+| Match won / lost | Green, yellow and white celebration / slow red fade | 5 / 4 seconds |
+
+Team lighting continues underneath temporary events. When an event ends, the engine blends back to the current team. A protected ACE takes precedence over an ordinary kill or round result. Detection depends on the player and round data CS2 supplies. Halftime, overtime and draw are preview-only events.
+
+Use the profile editor to adjust automatic switching, device participation, event priorities, timing, transitions and brightness. Preview an event on the 3D model without starting a match. The MX Keys Mini offers a white-backlight preview; physical game animations are disabled because the driver would have to write its manual backlight configuration. Game effects are temporary and the regular lighting profile is retained.
 
 ## 📸 Screenshots
 
@@ -82,9 +107,9 @@ flowchart LR
 ```
 
 - **A program rule beats a time rule.** While a game runs at night the game profile applies; when the game closes the night profile applies again, and in the morning the main profile returns, never "the previous profile".
-- **Changes go into the active profile.** Adjust a color while the night profile is active and the night profile remembers it.
+- **Edits belong to the profile where they started.** If another profile becomes active before you apply a draft, the app can ask you to reopen the editor.
 - **Choosing a main profile by hand** sets the active automatic profile aside until its rule ends.
-- **Devices that are off** receive the profile as soon as they come back.
+- **Offline devices** keep a saved target. On reconnect the app retries the current settings. Simulation has its own profiles, preferences and assignments.
 
 ## 🚀 Getting started
 
@@ -96,16 +121,20 @@ flowchart LR
 
 ### Run from source
 
+Run these PowerShell commands from the repository root in a Python virtual environment. The hardware installation commands assume a fresh `hardware/vendor` directory. Keep the supplied transport patch with the pinned rivalcfg version.
+
 ```powershell
 # 1. Desktop dependencies (pywebview, pystray, Pillow)
 python -m pip install -e ".[desktop]"
 
 # 2. Hardware libraries, installed beside the code (kept out of git)
 python -m pip install --target hardware/vendor rivalcfg==4.17.0 hidapi==0.15.0
+git apply --check --directory=hardware/vendor packaging/rivalcfg-4.17.0.patch
+git apply --directory=hardware/vendor packaging/rivalcfg-4.17.0.patch
 
 # 3. Build the interface
 cd frontend
-pnpm install
+pnpm install --frozen-lockfile
 pnpm build
 cd ..
 
@@ -133,13 +162,21 @@ python -m pip install pyinstaller
 powershell -ExecutionPolicy Bypass -File packaging/build.ps1
 ```
 
-The single-file app is written to `dist/UnifiedPeripheralManager.exe`. The **Start with Windows** option is available in the packaged app.
+Launch `dist/UnifiedPeripheralManager/UnifiedPeripheralManager.exe`. Copy the **whole folder**, including `_internal`, when moving the app. To update a separate installation, quit its tray process first and pass `-InstallDirectory <destination>` to the build script. The **Start with Windows** option is available in the packaged app.
 
 ### Run the tests
 
+Build the frontend first. Browser integration tests use Microsoft Edge. Some Windows input tests are opt-in and require an interactive desktop with focus on their own test window. The packaged smoke test uses WebView2, temporary data and simulated devices.
+
 ```powershell
-python -m unittest discover          # backend, desktop, hardware and automation
-cd frontend; pnpm test; pnpm typecheck
+python -m pip install playwright psutil
+python -m unittest discover
+cd frontend
+pnpm test
+pnpm typecheck
+cd ..
+# After building the EXE, check the packaged app in simulation mode
+python tests/release_smoke.py
 ```
 
 ## ⚠️ Known conflicts
@@ -169,6 +206,8 @@ flowchart TB
     tray --> window
     window --> UI
     UI <-->|JSON over loopback| api
+    cs2["CS2 Game State Integration"] -->|Authenticated local JSON| game["Event priorities and animation engine"]
+    game --> service
     api --> service
     service --> automation
     service --> hardware
@@ -195,10 +234,15 @@ tests/        Cross-module API and integration tests
 
 ## 🔒 Privacy and security
 
-- **Nothing leaves your computer.** There is no telemetry, account or cloud service. The interface loads no remote assets.
-- **Loopback only.** The API listens on `127.0.0.1` and requires a random session token that only the app's own window receives.
-- **Local data.** Settings, profiles and logs are stored in `%LOCALAPPDATA%\UnifiedPeripheralManager` and can be deleted from the app (*Profiles › Delete saved data*).
-- **No elevation.** The app runs as a normal user and never asks for administrator rights.
+| Local endpoint | When it runs | Purpose |
+|---|---|---|
+| `127.0.0.1:<dynamic port>` | While the desktop app runs, including in the tray | Serves the bundled interface and local API. The OS assigns the port and the app generates a session token. |
+| `127.0.0.1:38273/gsi` | When live CS2 integration is enabled | Accepts size-limited, rate-limited game updates authenticated with the installation's GSI token. |
+
+- Settings and profiles are stored locally under `%LOCALAPPDATA%\UnifiedPeripheralManager`. Simulation and hardware keep separate user settings. **Delete saved data** acts on the active mode.
+- Keep the generated CS2 configuration private because it contains the GSI token. The integration manages its own configuration file and checks ownership before removal.
+- The app runs as a normal Windows user. The bundled interface and game integration use local resources. User-assigned website actions open the selected URL in the default browser.
+- CS2 supplies game state through its GSI interface. The integration uses this feed to drive lights without reading game memory or injecting code.
 
 ## 🙏 Credits
 
