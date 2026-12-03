@@ -15,6 +15,7 @@ from typing import Any
 import uuid
 
 from . import light_sync, profile_rules
+from .battery_events import DEFAULT_OSD, EVENTS
 from .domain import ApiError, merge_settings, validate_settings, validate_settings_shape
 from .providers import DeviceProvider, HardwareProvider, SimulatedProvider
 
@@ -26,6 +27,7 @@ RESTORE_INTERVAL = 20
 # Seconds between checks of the automatic profiles' rules (time ranges, running programs).
 RULES_INTERVAL = 5
 MAX_PROFILE_BYTES = 1024 * 1024
+MAX_IDLE_MINUTES = 35791394
 DEFAULT_PROFILE = {"tr": "Varsayılan", "en": "Default"}
 
 
@@ -51,6 +53,9 @@ def _saved_preferences(directory: str | Path, filename="preferences.json", *, st
         if path.stat().st_size <= 64 * 1024:
             stored = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(stored, dict):
+                minutes = stored.get("mouseIdleMinutes")
+                if "mouseIdleMinutes" in stored and (type(minutes) is not int or not 1 <= minutes <= MAX_IDLE_MINUTES):
+                    stored["mouseIdleMinutes"] = 30
                 return stored
         raise ValueError("Invalid preferences file")
     except FileNotFoundError:
@@ -68,10 +73,14 @@ def saved_language(directory: str | Path) -> str | None:
 
 class DeviceService:
     def __init__(self, data_dir: str | Path | None = None, provider: DeviceProvider | None = None,
-                 *, mode: str = "simulation", automation_service=None, pick_file=None, autostart=None):
+                 *, mode: str = "simulation", automation_service=None, pick_file=None, autostart=None, recover_stores=False):
         if mode not in {"simulation", "hardware"}:
             raise ValueError("Mode must be simulation or hardware.")
         self.mode = mode
+        self.recover_stores = recover_stores
+        self.profile_recovery = False
+        self._profile_stamp = None
+        self._profile_version = 0
         self._autostart = autostart  # desktop.autostart.Autostart in the desktop app
         self.provider = provider if provider is not None else (HardwareProvider() if mode == "hardware" else SimulatedProvider())
         self._lock = threading.RLock()
@@ -91,6 +100,8 @@ class DeviceService:
         self._language = language if language in LANGUAGES else None
         self._configure_mouse_idle = None
         self._preference_listeners = []
+        self._configure_battery_indicators = None
+        self._configure_osd = self._preview_osd = None
         self._language_sequences = {}
         self._closed = False
         self._profiles: list[dict[str, Any]] = []
@@ -105,10 +116,23 @@ class DeviceService:
         self._profile_pending = set()
         self._rules_thread = None
         self._rules_wake = threading.Event()
-        with self._profile_store_lock():
-            self._refresh_profiles(watch_rules=False)
-        self._read_state()
+        try:
+            with self._profile_store_lock():
+                self._refresh_profiles(watch_rules=False)
+            self._read_state()
+            if self._desired_path.exists() and not self._profile(self._applied_id):
+                self._read_desired()
+        except (ValueError, TypeError, KeyError, OSError, ApiError):
+            if not recover_stores:
+                raise
+            LOGGER.exception("Profile storage needs repair; device changes are suspended")
+            self.profile_recovery = True
+            self._profiles = []
+            self._forget_missing()
         from .automation_service import AutomationCoordinator
+        if self.profile_recovery and automation_service is not None:
+            automation_service.close()
+            automation_service = None
         self.automation = AutomationCoordinator(self, automation_service, self._assignments_path, pick_file)
         self._presence_lock = threading.Lock()
         self._sessions = {}
@@ -117,6 +141,7 @@ class DeviceService:
         self._stopping = threading.Event()
         self._recheck = threading.Event()
         self.devices_revision = 0  # changes when devices came or went, so a window refreshes at once
+        self._settings_revision = 0
         self._device_listeners = []
         self._sync_config = deepcopy(light_sync.DEFAULT)
         if self._sync_path.exists():
@@ -133,7 +158,7 @@ class DeviceService:
                     active = {**active, "lighting": deepcopy(self._sync_config)}
                     self._store_profile(active)
             self._install_profile_snapshot(active)
-        elif self.mode == "simulation" and self._desired_path.exists():
+        elif not self.profile_recovery and self.mode == "simulation" and self._desired_path.exists():
             self.provider.restore_profile(self._read_desired())
         if isinstance(self.provider, HardwareProvider):
             player = getattr(self.provider.manager, "sync_player", None)
@@ -141,13 +166,15 @@ class DeviceService:
                 player.bind_restore_store(directory / "headset-restore.json")
         from .cs2 import CS2Profile
         self.cs2 = CS2Profile(self, directory)
-        self._configure_lights()
-        self.cs2.start()
-        self._watch_rules_if_needed()
+        if not self.profile_recovery:
+            self._configure_lights()
+            self.cs2.start()
+            self._watch_rules_if_needed()
         self._restore_worker = None
         if mode == "hardware":
-            self._restore_worker = threading.Thread(target=self._watch_devices, name="restore-settings", daemon=True)
-            self._restore_worker.start()
+            if not self.profile_recovery:
+                self._restore_worker = threading.Thread(target=self._watch_devices, name="restore-settings", daemon=True)
+                self._restore_worker.start()
             watch = getattr(self.provider, "watch_presence", None)
             if watch is not None:
                 watch(self.devices_changed)
@@ -221,12 +248,23 @@ class DeviceService:
         self._deletion_path.unlink()
 
     def _refresh_profiles(self, *, watch_rules=True):
+        if self.profile_recovery:
+            raise ApiError(409, "store_recovery", "Profile storage needs repair.")
         self._recover_profile_reset()
         self._recover_creation()
         self._recover_deletion()
-        if self._path.exists():
+        try:
+            info = self._path.stat()
+            stamp = (info.st_ino, info.st_mtime_ns, info.st_size)
+        except FileNotFoundError:
+            stamp = ()
+        if stamp == self._profile_stamp:
+            if watch_rules:
+                self._watch_rules_if_needed()
+            return
+        if stamp:
             try:
-                if self._path.stat().st_size > MAX_PROFILE_BYTES:
+                if info.st_size > MAX_PROFILE_BYTES:
                     raise ValueError("Profile store exceeds 1 MiB.")
                 loaded = json.loads(self._path.read_text(encoding="utf-8"))
                 self._validate_store(loaded)
@@ -235,6 +273,8 @@ class DeviceService:
                 raise ValueError(f"Invalid profile store at {self._path}; preserve or repair it before restarting.") from exc
         else:
             self._profiles = []
+        self._profile_stamp = stamp
+        self._profile_version += 1
         self._forget_missing()
         if watch_rules:
             self._watch_rules_if_needed()
@@ -438,16 +478,41 @@ class DeviceService:
             validate_settings(device, settings[device.id])
         return settings
 
-    def devices(self) -> list[dict[str, Any]]:
-        with self._lock:
-            self._finish_profile()
+    def _observe(self, include_snapshot, known_version=None):
+        for _ in range(3):
+            with self._lock:
+                self._finish_profile()
+                revision, settings_revision = self.devices_revision, self._settings_revision
             devices = [d.to_dict() for d in self.provider.devices()]
-            if self.mode == "hardware":
-                with self._profile_store_lock(self._desired_path):
-                    desired = self._read_desired()
-                for device in devices:
-                    device["desiredSettings"] = deepcopy(desired.get(device["id"], {}))
-            return devices
+            with self._lock:
+                if (revision, settings_revision) != (self.devices_revision, self._settings_revision):
+                    continue
+                if self.mode == "hardware" and not self.profile_recovery:
+                    with self._profile_store_lock(self._desired_path):
+                        desired = self._read_desired()
+                    for device in devices:
+                        device["desiredSettings"] = deepcopy(desired.get(device["id"], {}))
+                if not include_snapshot:
+                    return devices
+                if not self.profile_recovery:
+                    with self._profile_store_lock():
+                        self._refresh_profiles()
+                version = str(self._profile_version)
+                result = {"mode": self.mode, "devicesRevision": revision, "devices": devices,
+                          "lighting": self.light_sync(), "profileState": self.profile_state(),
+                          "assignments": self.automation.state(), "profilesVersion": version}
+                if self.profile_recovery:
+                    result["profileRecovery"] = True
+                if known_version != version:
+                    result["profiles"] = deepcopy(self._profiles)
+                return result
+        raise ApiError(503, "devices_changed", "Devices changed during refresh. Please retry.")
+
+    def devices(self) -> list[dict[str, Any]]:
+        return self._observe(False)
+
+    def snapshot(self, known_version=None):
+        return self._observe(True, known_version)
 
     def _read_desired(self):
         active = self._profile(self._applied_id)
@@ -568,13 +633,17 @@ class DeviceService:
                     return
                 pending = device_id in self._pending
                 reports = (device.telemetry or {}).get("writeVerification") == "readback"
-                if not returned and not pending and not reports:
+                drift = device_id == "aerox-3" and (device.telemetry or {}).get("dpiNeedsRestore") is True
+                if not returned and not pending and not reports and not drift:
                     continue
                 with self._profile_store_lock(self._desired_path):
                     saved = self._read_desired().get(device_id, {})
                 # A device that cannot report its settings only gets them again when it returns.
                 differs = bool(saved) and (pending or not (reports and self._matches(device.settings, saved)))
-                if not returned and not pending and not (reports and differs):
+                if drift and not returned and not pending:
+                    saved = {"dpi": saved["dpi"]} if "dpi" in saved else {}
+                    differs = bool(saved)
+                if not returned and not pending and not ((reports or drift) and differs):
                     continue
                 try:
                     if differs:
@@ -624,6 +693,8 @@ class DeviceService:
             unused.add("lightingZones")
         return all(current.get(key) == value for key, value in saved.items() if key not in unused)
     def _check_profile(self, expected_profile):
+        if self.profile_recovery:
+            raise ApiError(409, "store_recovery", "Profile storage needs repair.")
         if expected_profile is not ... and expected_profile != self._applied_id:
             raise ApiError(409, "profile_changed", "The active profile changed. Review the settings before applying.")
 
@@ -641,6 +712,7 @@ class DeviceService:
             else:
                 self._remember(device_id, validated)
                 self.provider.apply({device_id: validated})
+            self._settings_revision += 1
             result = next(d for d in self.devices() if d["id"] == device_id)
             if receipt:
                 result.setdefault("telemetry", {})["lastWrite"] = receipt
@@ -651,8 +723,8 @@ class DeviceService:
         if not values:
             return
         if self._applied_id is None:
-            if self.mode == "simulation" and self._desired_path.exists():
-                saved = self._read_desired()
+            if self.mode == "simulation":
+                saved = self._read_desired() if self._desired_path.exists() else self._current_snapshot()
                 saved[device_id] = merge_settings(saved.get(device_id, {}), deepcopy(values))
                 self._save(saved, self._desired_path)
             return
@@ -667,6 +739,8 @@ class DeviceService:
                 self._profiles = updated
 
     def profiles(self) -> list[dict[str, Any]]:
+        if self.profile_recovery:
+            return []
         with self._lock, self._profile_store_lock():
             self._refresh_profiles()
             return deepcopy(self._profiles)
@@ -837,7 +911,10 @@ class DeviceService:
         # Removing the journal commits all six local stores together.
         if self._reset_path.exists():
             before = json.loads(self._reset_path.read_text(encoding="utf8"))
-            for path in self._reset_files():
+            paths = self._reset_files()
+            if not isinstance(before, dict) or not before.keys() <= {path.name for path in paths}:
+                raise ValueError("Invalid reset journal; files preserved.")
+            for path in paths:
                 if path.name not in before:
                     path.unlink(missing_ok=True)
                 elif not path.exists() or json.loads(path.read_text(encoding="utf8")) != before[path.name]:
@@ -845,6 +922,8 @@ class DeviceService:
             self._reset_path.unlink()
 
     def clear_data(self) -> dict[str, Any]:
+        if self.automation.store_unavailable or self.profile_recovery:
+            raise ApiError(409, "store_recovery", "Repair local storage before clearing data.")
         # Match the CS2 save lock order. Never join the GSI worker under the service lock.
         with self.cs2.lifecycle:
             with self._lock, self.automation._lock, self._profile_store_lock(), self._profile_store_lock(self._assignments_path):
@@ -895,7 +974,7 @@ class DeviceService:
 
     def _play_lights(self):
         player = getattr(getattr(self.provider, "manager", None), "sync_player", None)
-        if isinstance(self.provider, HardwareProvider) and player is not None:
+        if not self.profile_recovery and isinstance(self.provider, HardwareProvider) and player is not None:
             config = self._sync_config
             if self.cs2.overlay:
                 config = {**config, "_game": self.cs2.overlay}
@@ -937,6 +1016,11 @@ class DeviceService:
         preferences = {"language": self.language()}
         if "mouseIdleMinutes" in self._stored_preferences:
             preferences["mouseIdleMinutes"] = self._stored_preferences["mouseIdleMinutes"]
+        if self._configure_osd or "batteryOsd" in self._stored_preferences:
+            preferences["batteryOsd"] = self._osd_options()
+        indicators = self._stored_preferences.get("trayBatteryIndicators")
+        if type(indicators) is bool:
+            preferences["trayBatteryIndicators"] = indicators
         mouse_idle = self._stored_preferences.get("mouseLightIdle")
         if type(mouse_idle) is bool:
             preferences["mouseLightIdle"] = mouse_idle
@@ -961,10 +1045,16 @@ class DeviceService:
                 if len(self._language_sequences) > 64:
                     del self._language_sequences[next(iter(self._language_sequences))]
                 return result
-        if not isinstance(body, dict) or not body or not set(body) <= {"language", "startWithWindows", "mouseLightIdle", "mouseIdleMinutes"}:
+        if not isinstance(body, dict) or not body or not set(body) <= {"language", "startWithWindows", "mouseLightIdle", "mouseIdleMinutes", "trayBatteryIndicators", "batteryOsd"}:
             raise ApiError(400, "invalid_preferences", "Invalid preferences.")
-        if "mouseIdleMinutes" in body and (type(body["mouseIdleMinutes"]) is not int or not 1 <= body["mouseIdleMinutes"] <= 35791394):
+        if "mouseIdleMinutes" in body and (type(body["mouseIdleMinutes"]) is not int or not 1 <= body["mouseIdleMinutes"] <= MAX_IDLE_MINUTES):
             raise ApiError(400, "invalid_preferences", "Invalid idle duration.")
+        if "batteryOsd" in body:
+            options = body["batteryOsd"]
+            if not isinstance(options, dict) or options.keys() != DEFAULT_OSD.keys() or any(type(v) is not bool for v in options.values()):
+                raise ApiError(400, "invalid_preferences", "Invalid battery OSD options.")
+        if "trayBatteryIndicators" in body and type(body["trayBatteryIndicators"]) is not bool:
+            raise ApiError(400, "invalid_preferences", "trayBatteryIndicators must be true or false.")
         if "mouseLightIdle" in body and type(body["mouseLightIdle"]) is not bool:
             raise ApiError(400, "invalid_preferences", "mouseLightIdle must be true or false.")
         if "language" in body and body["language"] not in LANGUAGES:
@@ -974,13 +1064,30 @@ class DeviceService:
                 raise ApiError(400, "invalid_preferences", "startWithWindows must be true or false.")
             if self._autostart is None or not self._autostart.available:
                 raise ApiError(409, "autostart_unavailable", "Starting with Windows is available only in the installed app.")
-            try:
-                self._autostart.set(body["startWithWindows"])
-            except OSError as exc:
-                raise ApiError(500, "autostart_failed", "The Windows startup entry could not be changed.") from exc
-        if {"language", "mouseLightIdle", "mouseIdleMinutes"} & body.keys():
-            self._store_preferences({key: body[key] for key in ("language", "mouseLightIdle", "mouseIdleMinutes") if key in body})
+        self._store_preferences(body)
         return self.preferences()
+
+    def _osd_options(self, preferences=None):
+        raw = (self._stored_preferences if preferences is None else preferences).get("batteryOsd")
+        return {key: raw[key] if isinstance(raw, dict) and type(raw.get(key)) is bool else default
+                for key, default in DEFAULT_OSD.items()}
+
+    def bind_osd(self, configure, preview):
+        with self._lock:
+            self._configure_osd, self._preview_osd = configure, preview
+            configure(self._osd_options())
+
+    def test_osd(self, body):
+        if not isinstance(body, dict) or set(body) != {"event"} or body["event"] not in EVENTS:
+            raise ApiError(400, "invalid_preferences", "Invalid OSD event.")
+        if not self._preview_osd or not self._preview_osd(body["event"]):
+            raise ApiError(409, "osd_unavailable", "The notification is disabled, unavailable or already queued.")
+        return {"queued": True}
+
+    def bind_battery_indicators(self, configure) -> None:
+        with self._lock:
+            configure(self._stored_preferences.get("trayBatteryIndicators") is not False)
+            self._configure_battery_indicators = configure
 
     def bind_mouse_idle(self, configure) -> None:
         with self._lock:
@@ -993,15 +1100,37 @@ class DeviceService:
     def _store_preferences(self, changes: dict) -> None:
         with self._lock, self._profile_store_lock(self._preferences_path):
             previous = _saved_preferences(self._preferences_path.parent, self._preferences_path.name, strict=True)
-            updated = {**previous, **changes}
-            idle_changed = bool({"mouseLightIdle", "mouseIdleMinutes"} & changes.keys()) and self._configure_mouse_idle is not None
-            self._save(updated, self._preferences_path)
-            if idle_changed:
+            stored = {key: value for key, value in changes.items() if key != "startWithWindows"}
+            updated = {**previous, **stored}
+            effects = []
+            if {"mouseLightIdle", "mouseIdleMinutes"} & stored.keys() and self._configure_mouse_idle:
+                def idle_args(config):
+                    return (config.get("mouseLightIdle") is True, config.get("mouseIdleMinutes", 30))
+                effects.append((self._configure_mouse_idle, idle_args(updated), idle_args(previous), "mouse_idle_unavailable"))
+            if "batteryOsd" in stored and self._configure_osd:
+                effects.append((self._configure_osd, (self._osd_options(updated),), (self._osd_options(previous),), "osd_unavailable"))
+            if "trayBatteryIndicators" in stored and self._configure_battery_indicators:
+                effects.append((self._configure_battery_indicators, (updated["trayBatteryIndicators"],),
+                                (previous.get("trayBatteryIndicators", True),), "indicators_unavailable"))
+            if "startWithWindows" in changes:
+                effects.append((self._autostart.set, (changes["startWithWindows"],),
+                                (self._autostart.enabled(),), "autostart_failed"))
+            if stored:
+                self._save(updated, self._preferences_path)
+            attempted = []
+            for callback, args, before, code in effects:
+                attempted.append((callback, before))
                 try:
-                    self._configure_mouse_idle(updated.get("mouseLightIdle") is True, updated.get("mouseIdleMinutes", 30))
-                except OSError as exc:
-                    self._save(previous, self._preferences_path)
-                    raise ApiError(500, "mouse_idle_unavailable", "Windows mouse activity could not be monitored.") from exc
+                    callback(*args)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    if stored:
+                        self._save(previous, self._preferences_path)
+                    for undo, original in reversed(attempted):
+                        try:
+                            undo(*original)
+                        except (OSError, RuntimeError, ValueError):
+                            LOGGER.exception("Native preference rollback failed")
+                    raise ApiError(500, code, "The preference could not be applied.") from exc
             self._stored_preferences = updated
             language = changes.get("language")
             if language is None:

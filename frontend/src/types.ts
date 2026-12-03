@@ -80,7 +80,7 @@ export interface Device {
   settings: Settings;
   desiredSettings?: Settings;
   status?: { code: string; message: string };
-  telemetry?: Record<string, unknown> & { batteryMillivolts?: number; writeVerification?: 'readback' | 'acknowledged'; fnKeys?: 'special' | 'standard'; sharedKeys?: string[] };
+  telemetry?: Record<string, unknown> & { reportedDpi?: number; dpiReportedAt?: string; batteryMillivolts?: number; writeVerification?: 'readback' | 'acknowledged'; fnKeys?: 'special' | 'standard'; sharedKeys?: string[] };
   limits: { dpi?: Range; pollingRates?: number[]; backlightLevel?: Range; lightingZones?: string[]; lightingEffects?: LightingEffect[]; lightingSpeedEffects?: LightingEffect[] };
 }
 
@@ -90,6 +90,8 @@ export interface Preferences {
   language: Language;
   /** Present only when Windows can start the app (the installed EXE). */
   startWithWindows?: boolean;
+  batteryOsd?: Record<'enabled' | 'charging' | 'unplugged' | 'full' | 'low20' | 'low10' | 'critical5', boolean>;
+  trayBatteryIndicators?: boolean;
   mouseLightIdle?: boolean;
   mouseIdleMinutes?: number;
 }

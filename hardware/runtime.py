@@ -16,11 +16,12 @@ import time
 import copy
 from datetime import datetime, timezone
 
-from . import AEROX_PRODUCTS, AEROX_WIRED, DPI_BUTTON_MAPPINGS, DeviceError, PeripheralAPI, hid_interfaces
+from . import AEROX_PRODUCTS, AEROX_WIRED, DeviceError, PeripheralAPI, hid_interfaces
 from backend.domain import merge_settings
 from backend.light_sync import breathing_gain, frame_color, mouse_cycle_phase
 from .sync_player import SyncPlayer, frame_delay
 from .hidpp import HidppReader
+from .aerox_dpi import AeroxDpi
 
 LOGGER = logging.getLogger(__name__)
 
@@ -78,7 +79,7 @@ class HardwareManager:
         self._writer = PeripheralAPI(allow_unverified_writes=True)
         self._keyboard = None
         self._next_slot = 1
-        self._dpi_routed = False
+        self.dpi_events = AeroxDpi(self)
         self._hid = None
         self._cache = None
         self._refreshed = 0
@@ -89,6 +90,8 @@ class HardwareManager:
         self._mouse_output = {}  # Last colors actually sent in this connection session.
         self.aerox_idle_dark = False
         self._mouse_sample = None
+        self._keyboard_monitor = None
+        self._battery_listener = None
         self._breathing = None  # (stop event, thread) of the software breathing effect
         # MX keys the app wants reported -> whether another app (e.g. Logi Options+) had diverted them
         # too and also receives their presses (None: not applied yet).
@@ -102,14 +105,13 @@ class HardwareManager:
 
     def _load(self):
         if self._hid is None:
+            vendor = Path(__file__).parent / 'vendor'
+            if vendor.is_dir() and str(vendor) not in sys.path:
+                sys.path.insert(0, str(vendor))
             try:
                 self._hid = importlib.import_module('hid')
-            except ImportError:
-                vendor = Path(__file__).parent / 'vendor'
-                if not vendor.is_dir():
-                    raise DeviceError('missing_dependency: hidapi')
-                sys.path.append(str(vendor))
-                self._hid = importlib.import_module('hid')
+            except ImportError as exc:
+                raise DeviceError('missing_dependency: hidapi') from exc
         return self._hid
 
     @staticmethod
@@ -143,12 +145,16 @@ class HardwareManager:
             mouse_paths = frozenset(d['path'] for d in interfaces if RECEIVERS.get((d['vendor_id'], d['product_id'])) == 'aerox-3')
             if not mouse_paths:
                 self._mouse_sample = None
+            if not mouse_paths:
+                self.dpi_events.detach()
             if mouse_paths:
                 wired = any(i['vendor_id'] == 0x1038 and i['product_id'] in AEROX_WIRED for i in interfaces)
                 device = self._base('aerox-3', 'SteelSeries Aerox 3 Wireless', 'mouse', 'wired' if wired else 'wireless')
                 try:
                     battery = self._mouse_status(mouse_paths)
                     device.update(batteryPercent=battery['battery_percent'], charging=battery['charging'])
+                    if self._on_control is not None:
+                        self.dpi_events.attach(interfaces if battery['battery_percent'] is not None else [])
                     if battery['battery_percent'] is None:
                         device.update(status='unavailable', error='Mouse battery unavailable; receiver detected')
                     else:
@@ -156,6 +162,7 @@ class HardwareManager:
                         device['capabilities'].update(lighting=True, dpi=True, pollingRate=True)
                         device.update(limits=copy.deepcopy(AEROX_LIMITS), writeVerification='acknowledged')
                 except (OSError, DeviceError, ValueError) as exc:
+                    self.dpi_events.detach()
                     device.update(status='unavailable', error=str(exc))
                 result.append(device)
             if any(d['vendor_id'] == 0x046d and d['product_id'] == 0x0afe for d in interfaces):
@@ -199,6 +206,9 @@ class HardwareManager:
                             device = self._base('mx-keys-mini', f'Logitech {name}', 'keyboard', 'wireless')
                             try:
                                 device['batteryPercent'], device['charging'] = reader.battery()
+                                completed = getattr(reader, "charge_complete", None)
+                                if type(completed) is bool:
+                                    device["chargeComplete"] = completed
                                 state = self._backlight_state(reader)
                                 device['capabilities']['backlight'] = True
                                 device.update(settings=state['settings'], writeVerification='readback',
@@ -242,6 +252,13 @@ class HardwareManager:
                     device['connection'] = 'connected'
                 device['telemetry'] = {'transport':device.pop('transport', 'wireless'), 'charging':device.pop('charging'),
                                        'source':device.pop('source'), 'observedAt':device.pop('observedAt')}
+                if device_id == 'aerox-3' and device['status'] == 'connected' and self.dpi_events.observed:
+                    dpi, at, slots = self.dpi_events.observed
+                    expected = self.dpi_events.target
+                    device['telemetry'].update(reportedDpi=dpi, dpiReportedAt=at,
+                        dpiNeedsRestore=expected is not None and slots != [expected] * (2 if self.dpi_events.mode == 'action' else 1))
+                if "chargeComplete" in device:
+                    device["telemetry"]["chargeComplete"] = device.pop("chargeComplete")
                 millivolts = device.pop('batteryMillivolts', None)
                 if millivolts is not None:
                     # The percentage is estimated from this measured voltage.
@@ -443,7 +460,9 @@ class HardwareManager:
         self._require(settings, {'dpi', 'pollingRate'} | lighting_keys)
         receipts = []
         if 'dpi' in settings:
-            receipts.append(self._writer.set_setting('aerox-3', 'dpi', settings['dpi']))
+            if self.dpi_events.mode == 'action':
+                self.dpi_events.attach(hid_interfaces(self._load(), 0x1038))
+            receipts.append(self.dpi_events.write(settings['dpi'], self.dpi_events.mode))
         if 'pollingRate' in settings:
             receipts.append(self._writer.set_setting('aerox-3', 'polling_rate', settings['pollingRate']))
         if lighting_keys & set(settings):
@@ -578,13 +597,8 @@ class HardwareManager:
             self._breathing = None
 
     def set_aerox_dpi_button(self, mode):
-        """'dpi' (native), 'disabled', or 'action' (sends F23 for an app action)."""
-        if mode not in DPI_BUTTON_MAPPINGS:
-            raise ValueError('unsupported DPI button mode')
         with self._lock:
-            self._load()
-            self._writer.set_setting('aerox-3', 'buttons_mapping', DPI_BUTTON_MAPPINGS[mode])
-            self._dpi_routed = mode == 'action'
+            self.dpi_events.set_mode(mode)
 
     def _apply_g733(self, settings):
         keys = ('lightingColor', 'lightingBrightness', 'lightingZones', 'lightingEffect', 'lightingSpeed')
@@ -783,6 +797,68 @@ class HardwareManager:
             self._presence = (stop, thread)
             thread.start()
 
+    def watch_keyboard_battery(self, callback):
+        if self._keyboard_monitor:
+            stop, thread = self._keyboard_monitor
+            if callback is not None:
+                return
+            stop.set()
+            thread.join()
+            self._keyboard_monitor = None
+        elif callback is not None:
+            stop = threading.Event()
+            thread = threading.Thread(target=self._keyboard_battery_loop, args=(callback, stop),
+                                      name="mx-battery", daemon=True)
+            self._keyboard_monitor = stop, thread
+            thread.start()
+
+    def _keyboard_battery_loop(self, callback, stop):
+        while not stop.is_set():
+            slot = self._keyboard
+            if slot:
+                try:
+                    handle = self._open(self._load(), BOLT_HIDPP)
+                    try:
+                        self._keyboard_battery_session(handle, slot, callback, stop)
+                    finally:
+                        handle.close()
+                except (OSError, DeviceError, ValueError, ImportError):
+                    pass  # Receiver asleep or removed. Reopen and verify identity.
+            stop.wait(1)
+
+    def _keyboard_battery_session(self, handle, slot, callback, stop):
+        reader = HidppReader(handle, slot, software_id=8, timeout=1.2)
+        if reader.name() not in ("MX Keys Mini", "MX Keys Mini for Business"):
+            return
+        index = reader.feature(0x1004)
+        def emit(reading):
+            level, charging = reading
+            if not stop.is_set():
+                callback([self._battery_reading("mx-keys-mini", "Logitech MX Keys Mini", "keyboard",
+                    level, charging, chargeComplete=reader.charge_complete)])
+        def handle_report(report):
+            if len(report) < 7 or report[1] != slot:
+                return
+            if report[0] == 0x10 and report[2] == 0x41:
+                raise OSError("Keyboard reconnected")
+            if index and report[0] == 0x11 and report[2:4] == bytes((index, 0)):
+                emit(reader.unified_battery(report[4:]))
+
+        reader.on_report = handle_report
+        due = 0
+        while not stop.is_set() and self._keyboard in (None, slot):
+            if time.monotonic() >= due:
+                if self._keyboard is None:
+                    return  # A subsequent session verifies the pairing again.
+                emit(reader.unified_battery(reader.query(index, 0x10)) if index else reader.battery())
+                due = time.monotonic() + (5 if index else 3)
+            report = bytes(handle.read(64, 250))
+            handle_report(report)
+
+    def watch_batteries(self, listener):
+        with self._lock:
+            self._battery_listener = listener
+
     def _presence_state(self):
         interfaces = hid_interfaces(self._load())
         receivers = frozenset((d['vendor_id'], d['product_id'], d['path']) for d in interfaces
@@ -791,9 +867,35 @@ class HardwareManager:
             mouse_paths = frozenset(path for vendor, _, path in receivers if vendor == 0x1038)
             if not mouse_paths:
                 self._mouse_sample = None
+            listener = self._battery_listener
+            samples = []
             mouse = bool(mouse_paths) and self._mouse_responds(mouse_paths)
-            headset = any(product == 0x0afe for _, product, _ in receivers) and self._headset_responds(interfaces)
+            if mouse and listener:
+                battery = self._mouse_sample[2]
+                wired = any(v == 0x1038 and p in AEROX_WIRED for v,p,_ in receivers)
+                samples.append(self._battery_reading("aerox-3", "SteelSeries Aerox 3 Wireless", "mouse",
+                    battery["battery_percent"], battery["charging"], transport="wired" if wired else "wireless"))
+            headset = any(product == 0x0afe for _, product, _ in receivers) and self._headset_responds(interfaces, samples if listener else None)
+            if listener and not self._keyboard_monitor and self._keyboard and any(product == 0xc548 for _, product, _ in receivers):
+                try:
+                    handle = self._open(self._hid, BOLT_HIDPP, interfaces)
+                    try:
+                        reader = HidppReader(handle, self._keyboard, timeout=0.20)
+                        level, charging = reader.battery()
+                        samples.append(self._battery_reading("mx-keys-mini", "Logitech MX Keys Mini", "keyboard",
+                            level, charging, chargeComplete=reader.charge_complete))
+                    finally:
+                        handle.close()
+                except (DeviceError, OSError, ValueError):
+                    pass  # A sleeping keyboard must not suppress the other readings.
+        if listener:
+            listener(samples)
         return receivers, mouse, headset
+
+    @staticmethod
+    def _battery_reading(key, name, kind, level, charging, **extra):
+        return dict(id=key, name=name, kind=kind, connection="connected", batteryPercent=level,
+                    telemetry=dict(charging=charging, **extra))
 
     def _mouse_status(self, paths):
         # Called under the manager lock by both discovery paths. A cable change bypasses the cache.
@@ -802,7 +904,7 @@ class HardwareManager:
             if paths == previous_paths and time.monotonic() < expires:
                 return battery
         battery = self._api.status('aerox-3')
-        interval = AEROX_STATUS_INTERVAL if battery['battery_percent'] is not None else PRESENCE_INTERVAL
+        interval = AEROX_STATUS_INTERVAL if not self._battery_listener and battery['battery_percent'] is not None else PRESENCE_INTERVAL
         self._mouse_sample = (paths, time.monotonic() + interval, battery)
         return battery
 
@@ -812,13 +914,17 @@ class HardwareManager:
         except (OSError, ValueError, DeviceError):
             return False
 
-    def _headset_responds(self, interfaces):
+    def _headset_responds(self, interfaces, samples=None):
         try:
             handle = self._open(self._hid, G733_HIDPP, interfaces)
         except (OSError, DeviceError):
             return False
         try:
-            HidppReader(handle, 0xFF).adc_battery()  # fails while the headset is off
+            reading = HidppReader(handle, 0xFF).adc_battery()  # fails while the headset is off
+            if samples is not None:
+                level, charging, millivolts = reading
+                samples.append(self._battery_reading("g733", "Logitech G733", "headset", level, charging,
+                                                      batteryMillivolts=millivolts))
             return True
         except (OSError, ValueError):
             return False
@@ -837,9 +943,9 @@ class HardwareManager:
                 changed = set()
                 for vendor, product, _ in state[0] ^ last[0]:  # receivers plugged, removed or moved
                     changed.add(RECEIVERS[(vendor, product)])
-                if state[1] and not last[1]:
+                if bool(state[1]) != bool(last[1]):
                     changed.add('aerox-3')
-                if state[2] and not last[2]:
+                if bool(state[2]) != bool(last[2]):
                     changed.add('g733')
                 if changed:
                     self._cache = None
@@ -849,6 +955,7 @@ class HardwareManager:
                             self.sync_player.retry.pop(device,None)
                             if device == 'aerox-3':
                                 self._mouse_output.clear()
+                                self.dpi_events.detach()
                         self.sync_player.wake.set()
                     if 'aerox-3' in changed and state[1]:
                         try:
@@ -1034,7 +1141,11 @@ class HardwareManager:
                     handle.close()
 
     def close(self):
-        if self._dpi_routed:
+        self.watch_keyboard_battery(None)
+        with self._lock:
+            self._on_control = None
+            self.dpi_events.detach()
+        if self.dpi_events.mode == 'action':
             try:
                 self.set_aerox_dpi_button('dpi')
             except (OSError, DeviceError):

@@ -141,7 +141,7 @@ class RealModeIntegrationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(state['devices']['aerox-3']['assignments']['dpi'], {'type': 'media', 'key': 'play_pause'})
         self.assertEqual(self.hardware.routed[-1], ('aerox-3', 'dpi', 'action'))
-        self.assertEqual(self.automation.bindings, {'key:F23': Action('shortcut', keys=('MEDIA_PLAY_PAUSE',))})
+        self.assertEqual(self.automation.bindings, {'device:aerox-3:dpi': Action('shortcut', keys=('MEDIA_PLAY_PAUSE',))})
         self.assertTrue(self.automation.enabled)
         status, state = self.request('PUT', '/assignments/aerox-3/dpi', {'type': 'disabled'})
         self.assertEqual(self.hardware.routed[-1], ('aerox-3', 'dpi', 'disabled'))
@@ -162,7 +162,7 @@ class RealModeIntegrationTests(unittest.TestCase):
         self.start()
         status, state = self.request('GET', '/assignments')
         self.assertEqual(state['devices']['aerox-3']['assignments']['dpi'], action)
-        self.assertEqual(self.automation.bindings, {'key:F23': Action('url', target='https://example.org/')})
+        self.assertEqual(self.automation.bindings, {'device:aerox-3:dpi': Action('url', target='https://example.org/')})
         deadline = time.monotonic() + 3
         while not self.hardware.routed and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -236,7 +236,7 @@ class RealModeIntegrationTests(unittest.TestCase):
         self.assertEqual((status, payload), (200, {'path': str(target)}))
         status, state = self.request('PUT', '/assignments/aerox-3/dpi', {'type': 'open', 'path': str(target)})
         self.assertEqual(status, 200)
-        self.assertEqual(self.automation.bindings['key:F23'], Action('open', target=str(target.resolve())))
+        self.assertEqual(self.automation.bindings['device:aerox-3:dpi'], Action('open', target=str(target.resolve())))
         self.picked = None
         self.assertEqual(self.request('POST', '/dialogs/open-file', {})[1], {'path': None})
         self.stop()

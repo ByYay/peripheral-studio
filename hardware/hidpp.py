@@ -24,6 +24,8 @@ class HidppReader:
         # A long-lived handle also receives replies meant for other readers; a reserved
         # software id keeps them from matching its own requests.
         self.handle, self.slot, self.timeout = handle, slot, timeout
+        self.charge_complete = None
+        self.on_report = None
         self.fixed_id = software_id
         self.software_id = software_id or 10
 
@@ -40,6 +42,8 @@ class HidppReader:
                 return reply[4:]
             if len(reply) >= 7 and reply[1] == self.slot and reply[2] == 0xff and reply[3:5] == header[2:4]:
                 raise OSError('HID++ error: %d' % reply[5])
+            if self.on_report is not None and reply:
+                self.on_report(reply)
         raise TimeoutError('HID++ response timeout')
 
     def feature(self, feature_id):
@@ -76,12 +80,21 @@ class HidppReader:
         index = self.feature(0x1004)
         if index:
             data = self.query(index, 0x10)
-            level, status = data[0], data[2]
+            return self.unified_battery(data)
         else:
             index = self.feature(0x1000)
             if not index:
                 return None, None
             data = self.query(index)
             level, status = data[0], data[2]
+        self.charge_complete = status == 3 if status <= 4 else None
         return (level if 0 <= level <= 100 else None,
                 status in (1, 2, 3, 4) if status <= 4 else None)
+
+    def unified_battery(self, data):
+        if len(data) < 3:
+            raise ValueError("Incomplete unified battery report")
+        level, band, status = data[:3]
+        self.charge_complete = status == 3 if status <= 3 else None
+        percent = level if level <= 100 and (level or not band) else None
+        return percent, status in (1, 2, 3) if status <= 3 else None

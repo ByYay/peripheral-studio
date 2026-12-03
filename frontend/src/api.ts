@@ -23,7 +23,7 @@ if (fragment.has('token')) {
   window.history.replaceState(null, '', window.location.pathname + window.location.search);
 }
 
-async function request<T>(path: string, method = 'GET', body?: unknown, timeoutMs = 8000, expectedProfile?: string | null): Promise<T> {
+async function request<T>(path: string, method = 'GET', body?: unknown, timeoutMs = 8000, expectedProfile?: string | null, profilesVersion?: string): Promise<T> {
   if (!token) throw new ApiRequestError('session_unavailable', 'Session unavailable. Close and reopen the desktop application.');
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
@@ -32,6 +32,7 @@ async function request<T>(path: string, method = 'GET', body?: unknown, timeoutM
       method,
       headers: {
         'X-UPM-Token': token,
+        ...(profilesVersion ? { 'X-UPM-Profiles-Version': profilesVersion } : {}),
         ...(expectedProfile !== undefined ? { 'X-UPM-Profile': expectedProfile ?? '' } : {}),
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
       },
@@ -62,8 +63,15 @@ export async function getDevices(): Promise<Device[]> {
   return (await request<{ devices: Device[] }>('/devices')).devices;
 }
 export interface ProfileList { profiles: Profile[]; profileState: ProfileState }
-export function getSnapshot(): Promise<ProfileList & { lighting: LightSync; devices: Device[]; assignments: AssignmentState; mode: 'simulation' | 'hardware'; devicesRevision: number }> {
-  return request('/snapshot');
+type Snapshot = ProfileList & { lighting: LightSync; devices: Device[]; assignments: AssignmentState; mode: 'simulation' | 'hardware'; devicesRevision: number; profileRecovery?: boolean };
+let profileCache: { version: string; profiles: Profile[] } | undefined;
+export async function getSnapshot(): Promise<Snapshot> {
+  const cached = profileCache;
+  const fresh = await request<Omit<Snapshot, 'profiles'> & { profiles?: Profile[]; profilesVersion?: string }>('/snapshot', 'GET', undefined, 8000, undefined, cached?.version);
+  const profiles = fresh.profiles ?? (cached && fresh.profilesVersion === cached.version ? cached.profiles : undefined);
+  if (!profiles) throw new ApiRequestError('invalid_snapshot', 'Incomplete profile snapshot.');
+  if (fresh.profilesVersion && fresh.profiles) profileCache = { version: fresh.profilesVersion, profiles };
+  return { ...fresh, profiles };
 }
 export function getProfiles(): Promise<ProfileList> {
   return request('/profiles');
@@ -112,6 +120,13 @@ export function savePreferences(language: Language): Promise<Preferences> {
 }
 export function saveStartWithWindows(enabled: boolean): Promise<Preferences> {
   return request('/preferences', 'PUT', { startWithWindows: enabled });
+}
+export const saveBatteryOsd = (batteryOsd: NonNullable<Preferences['batteryOsd']>) =>
+  request<Preferences>('/preferences', 'PUT', { batteryOsd });
+export const previewBatteryOsd = (event: Exclude<keyof NonNullable<Preferences['batteryOsd']>, 'enabled'>) =>
+  request('/battery-osd/test', 'POST', { event });
+export function saveTrayBatteryIndicators(enabled: boolean): Promise<Preferences> {
+  return request('/preferences', 'PUT', { trayBatteryIndicators: enabled });
 }
 export function saveIdleMinutes(mouseIdleMinutes: number): Promise<Preferences> {
   return request('/preferences', 'PUT', { mouseIdleMinutes });

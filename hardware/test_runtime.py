@@ -455,10 +455,13 @@ class RuntimeTests(unittest.TestCase):
         manager = HardwareManager()
         manager._writer = Mock()
         with patch.object(manager, '_load') as load:
-            manager.set_aerox_dpi_button('action')
             manager.apply('aerox-3', {'dpi': 800})
+            manager.dpi_events.path = b'event'
+            with patch.object(manager.dpi_events, 'attach'), patch('hardware.aerox_dpi.hid_interfaces'):
+                manager.set_aerox_dpi_button('action')
         self.assertEqual(load.call_count, 2)
-        manager._writer.set_setting.assert_any_call('aerox-3', 'buttons_mapping', 'buttons(button6=F23)')
+        self.assertEqual([c.args for c in manager._writer.set_setting.call_args_list],
+                         [('aerox-3', 'dpi', 800), ('aerox-3', 'dpi_pair', 800)])
 
     def test_aerox_writes_are_acknowledged_not_verified(self):
         manager = HardwareManager()

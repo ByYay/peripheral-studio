@@ -302,10 +302,10 @@ class AuditTests(unittest.TestCase):
         manager.sync_player=None
         manager.enumerate_devices.return_value=[]
         svc=self.service(mode='hardware',provider=HardwareProvider(manager))
-        self.assertNotIn('dpi',svc.automation.state()['devices']['aerox-3']['controls'])
-        with self.assertRaises(ApiError):
-            svc.automation.save('aerox-3','dpi',{'type':'disabled'})
-        manager.set_aerox_dpi_button.assert_not_called()
+        self.assertIn('dpi',svc.automation.state()['devices']['aerox-3']['controls'])
+        svc.automation.save('aerox-3','dpi',{'type':'disabled'})
+        self.assertEqual(svc.automation.state()['devices']['aerox-3']['assignments']['dpi'], {'type':'disabled'})
+        manager.set_aerox_dpi_button.assert_not_called()  # no action runner in this test
 
     def test_21_wired_pid_reports_wired_transport(self):
         m=HardwareManager()
@@ -394,7 +394,7 @@ class InterfaceTests(unittest.TestCase):
         level=[20]
         self.mouse_snapshot({},lambda:level[0])
         alert=self.page.get_by_text('Low battery: SteelSeries Aerox 3 Wireless.',exact=True)
-        self.expect(alert).to_be_visible()
+        self.expect(alert).to_have_count(0)  # Native OSD owns battery notifications.
         for percent in (21,20):
             level[0]=percent
             with self.page.expect_response(lambda response: response.url.endswith('/snapshot')):

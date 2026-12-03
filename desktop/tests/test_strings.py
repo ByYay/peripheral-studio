@@ -10,9 +10,10 @@ class StringsTests(unittest.TestCase):
     def test_unknown_language_falls_back_to_english(self):
         self.assertEqual(text("de", "tray.quit"), "Quit")
 
-    def test_battery_notification_formats(self):
-        self.assertEqual(text("en", "battery.message", name="Aerox", level=15), "Aerox: 15% battery remaining.")
-        self.assertEqual(text("tr", "battery.message", name="Aerox", level=15), "Aerox: kalan pil %15.")
+    def test_charge_messages_have_distinct_turkish_and_english_labels(self):
+        from desktop.battery_osd import LABELS
+        self.assertEqual(LABELS["charging"][:2], ("Charging", "Şarj oluyor"))
+        self.assertEqual(LABELS["unplugged"][:2], ("Charger disconnected", "Şarj bağlantısı kesildi"))
 
     def test_script_header_keeps_literal_path_braces(self):
         header = text("tr", "script.header", path=r"C:\{x}\a.py", sha256="0" * 64)

@@ -15,7 +15,7 @@ MAX_SCRIPT_BYTES = 64 * 1024
 # Triggers reported by device listeners (diverted MX Keys keys, G733 buttons; see backend CONTROLS);
 # the Windows hooks never produce them, they only reach the runner through execute().
 DEVICE_CONTROLS = frozenset([f"device:mx-keys-mini:{key}" for key in ("F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "INS")]
-                            + ["device:g733:g1", "device:g733:g2"])
+                            + ["device:g733:g1", "device:g733:g2", "device:aerox-3:dpi"])
 
 
 class WindowsAutomation:

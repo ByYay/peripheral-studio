@@ -135,13 +135,13 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(launcher.main([]), 1)
         self.assertIn("Derlenmiş arayüz bulunamadı", errors.getvalue())
 
-    def test_discrete_gpu_is_requested_without_dropping_existing_arguments(self):
+    def test_launch_preserves_user_gpu_policy_and_existing_arguments(self):
         with patch.dict("os.environ", {"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS": "--remote-debugging-port=1"}):
             self.launch()
             self.launch()
             import os
             self.assertEqual(os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"],
-                             "--remote-debugging-port=1 --force_high_performance_gpu")
+                             "--remote-debugging-port=1")
 
     def test_server_creation_failure_closes_automation(self):
         self.factory.side_effect = OSError("port unavailable")

@@ -9,10 +9,28 @@ if not (assets / 'index.html').is_file():
 # Optional workspace hardware dependencies; hardware.runtime loads them from
 # hardware/vendor and hardware/tools beside its module, and reports them missing otherwise.
 icon = root / 'desktop' / 'assets' / 'upm.ico'  # packaging/make_icon.py
-datas = [(str(assets), 'frontend/dist'), (str(icon.parent), 'desktop/assets')]
-for folder in ('vendor', 'tools'):
-    if (root / 'hardware' / folder).is_dir():
-        datas.append((str(root / 'hardware' / folder), f'hardware/{folder}'))
+# Ship the assets reachable from this build's manifest, even in a reused dist directory.
+import json
+manifest = json.loads((assets / '.vite' / 'manifest.json').read_text(encoding='utf8'))
+files = {'index.html'}
+for chunk in manifest.values():
+    files.add(chunk['file'])
+    files.update(chunk.get('css', []))
+    files.update(chunk.get('assets', []))
+datas = [(str(assets / name), str(Path('frontend/dist') / Path(name).parent)) for name in sorted(files)]
+datas.append((str(icon), 'desktop/assets'))
+vendor = root / 'hardware/vendor'
+for file in sorted(vendor.rglob('*')):
+    if not file.is_file():
+        continue
+    rel = file.relative_to(vendor)
+    if (rel.parts[0] == 'rivalcfg' and file.suffix == '.py'
+            or len(rel.parts) == 1 and file.name.startswith('hid.') and file.suffix == '.pyd'
+            or rel.parts[0].endswith('.dist-info') and ('licenses' in rel.parts or file.name in ('METADATA', 'LICENSE', 'COPYING'))):
+        datas.append((str(file), str(Path('hardware/vendor') / rel.parent)))
+tool = root / 'hardware/tools/headsetcontrol.exe'
+if tool.is_file():
+    datas.append((str(tool), 'hardware/tools'))
 
 a = Analysis(
     [str(root / 'packaging' / 'entry.py')],
@@ -24,7 +42,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['PyQt5', 'PyQt6', 'PySide2', 'PySide6', 'webview.platforms.qt',
+    excludes=['cryptography', 'PyQt5', 'PyQt6', 'PySide2', 'PySide6', 'webview.platforms.qt',
               'webview.platforms.gtk', 'webview.platforms.cocoa', 'webview.platforms.android',
               'cefpython3', 'tkinter'],
     noarchive=False,

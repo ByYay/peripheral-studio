@@ -27,16 +27,16 @@ class SimulatedProvider:
     def __init__(self) -> None:
         # These limits describe the simulator, not verified hardware support.
         self._devices = [
-            Device("mx-keys-mini", "Logitech MX Keys Mini", "keyboard", "simulated", 78,
+            Device("mx-keys-mini", "Logitech MX Keys Mini", "keyboard", "simulated", 8,
                    {"lighting": False, "dpi": False, "pollingRate": False, "backlight": True},
                    {"backlightMode": "auto", "backlightLevel": 4},
                    {"backlightLevel": {"min": 0, "max": 7, "step": 1}}),
-            Device("g733", "Logitech G733", "headset", "simulated", 64,
+            Device("g733", "Logitech G733", "headset", "simulated", 19,
                    {"lighting": True, "dpi": False, "pollingRate": False, "backlight": False},
                    {"lightingColor": "#8B5CF6", "lightingBrightness": 70},
                    {"lightingZones": ["top", "bottom"], "lightingEffects": ["static", "breathing", "rainbow"],
                     "lightingSpeedEffects": ["breathing", "rainbow"]}),
-            Device("aerox-3", "SteelSeries Aerox 3 Wireless", "mouse", "simulated", 91,
+            Device("aerox-3", "SteelSeries Aerox 3 Wireless", "mouse", "simulated", 12,
                    {"lighting": True, "dpi": True, "pollingRate": True, "backlight": False},
                    {"lightingColor": "#22D3EE", "lightingBrightness": 80, "dpi": 800, "pollingRate": 1000},
                    {"dpi": {"min": 100, "max": 18000, "step": 100}, "pollingRates": [125, 250, 500, 1000],
@@ -63,7 +63,6 @@ class SimulatedProvider:
 class HardwareProvider:
     """Translate the hardware-owned runtime without inventing capabilities."""
 
-    unsupported_controls = {"aerox-3": {"dpi"}}
 
     def __init__(self, manager=None):
         if manager is None:

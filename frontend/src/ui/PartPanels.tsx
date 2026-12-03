@@ -174,7 +174,7 @@ export function GeneralPanel({ device, draft, setDraft, busy, mode }: { device: 
   const fnKeys = device.telemetry?.fnKeys;
   return <div className="editor-stack">
     {device.kind === 'mouse' && (device.capabilities.dpi && device.limits.dpi ? <label className="control-label">
-      {t('dpi.label')}<output>{draft.dpi ?? '—'} <span>DPI</span></output>
+      {mode === 'hardware' ? (language === 'tr' ? 'Hedef DPI' : 'Target DPI') : t('dpi.label')}<output>{draft.dpi ?? '—'} <span>DPI</span></output>
       <input type="range" aria-label={t('dpi.label')} min={device.limits.dpi.min} max={device.limits.dpi.max}
         step={device.limits.dpi.step} value={draft.dpi ?? device.limits.dpi.min} disabled={busy}
         onChange={event => {
@@ -182,6 +182,7 @@ export function GeneralPanel({ device, draft, setDraft, busy, mode }: { device: 
           setDraft(previous => ({ ...previous, dpi }));
         }} />
       <span className="range-labels"><span>{device.limits.dpi.min} DPI</span><span>{device.limits.dpi.max} DPI</span></span>
+      {mode === 'hardware' && <small>{language === 'tr' ? 'Farenin son bildirdiği DPI' : 'Last DPI reported by mouse'} · {typeof device.telemetry?.reportedDpi === 'number' ? `${device.telemetry.reportedDpi} DPI${device.telemetry.dpiReportedAt ? ' · ' + new Date(device.telemetry.dpiReportedAt).toLocaleTimeString(language) : ''}` : (language === 'tr' ? 'Bildirim bekleniyor' : 'Awaiting report')}</small>}
     </label> : <Notice>{t('dpi.unavailable')}</Notice>)}
     <div className={`battery-card ${charging ? 'charging' : ''}`}><div><span className="eyebrow">{mode === 'simulation' ? t('battery.simulated') : t('battery.device')}</span><strong>{language === 'tr' && sign}{battery ?? '—'}{language !== 'tr' && sign}</strong><span>{battery === null ? t('battery.unreadable') : charging ? t('battery.charging') : typeof millivolts === 'number' ? t('battery.voltageEstimate', { mv: millivolts }) : battery <= 20 ? t('battery.low') : t('battery.reported')}</span></div><Icon name={charging ? 'bolt' : 'battery'} size={52} /></div>
     {device.capabilities.pollingRate && device.limits.pollingRates && <label>{t('polling.label')}<select value={draft.pollingRate ?? ''} disabled={busy} onChange={event => setDraft(previous => ({ ...previous, pollingRate: Number(event.target.value) }))}>{draft.pollingRate === undefined && <option value="" disabled>—</option>}{device.limits.pollingRates.map(rate => <option key={rate} value={rate}>{rate} Hz</option>)}</select></label>}
@@ -215,7 +216,15 @@ export function AssignmentPanel({ device, control, state, busy, onSave, onPickFi
   return <div className="editor-stack">
     {!state?.available && <Notice>{t('assign.unavailable')}</Notice>}
     {state?.error && <div className="notice" role="alert">{state.error}</div>}
-    <div className="action-grid" role="radiogroup" aria-label={t('assign.title')}>{actionTypes.map(item => <button key={item.type} type="button" role="radio" aria-checked={choice.type === item.type} className={choice.type === item.type ? 'chosen' : ''} disabled={busy} onClick={() => select(item.type)}><Icon name={item.icon} size={18} /><span>{t(`action.${item.type}` as MessageKey)}</span></button>)}</div>
+    <div className="action-grid" role="radiogroup" aria-label={t('assign.title')}>{actionTypes.map(item => <button key={item.type} type="button" role="radio" aria-checked={choice.type === item.type} tabIndex={choice.type === item.type ? 0 : -1}
+      onKeyDown={event => {
+        const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key as 'ArrowRight' | 'ArrowDown' | 'ArrowLeft' | 'ArrowUp'];
+        if (!step) return;
+        event.preventDefault();
+        const index = (actionTypes.indexOf(item) + step + actionTypes.length) % actionTypes.length;
+        select(actionTypes[index].type);
+        event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[index]?.focus();
+      }} className={choice.type === item.type ? 'chosen' : ''} disabled={busy} onClick={() => select(item.type)}><Icon name={item.icon} size={18} /><span>{t(`action.${item.type}` as MessageKey)}</span></button>)}</div>
     {choice.type === 'open' && <div className="file-pick"><button className="button secondary" type="button" disabled={busy || !state?.filePicker} onClick={() => void onPickFile().then(path => { if (path) setChoice({ type: 'open', path }); })}><Icon name="plus" size={16} />{t('assign.browse')}</button><span title={choice.path}>{choice.path || t('assign.noFile')}</span></div>}
     {choice.type === 'url' && <label>{t('action.url')}<input value={choice.url ?? ''} placeholder="https://" maxLength={2048} disabled={busy} onChange={event => setChoice({ type: 'url', url: event.target.value.trim() })} /></label>}
     {choice.type === 'media' && <label>{t('action.media')}<select value={choice.key} disabled={busy} onChange={event => setChoice({ type: 'media', key: event.target.value })}>{media.map(key => <option key={key} value={key}>{t(`media.${key}` as MessageKey)}</option>)}</select></label>}

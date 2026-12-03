@@ -164,7 +164,12 @@ class CS2Profile:
             zones = config["zones"].get(device, ["white"])
             track = self.effect(device,key,event,now,{"flashed":255},key in CONTINUOUS,zones)
             settings = config["transitions"]
-            if device != "mx-keys-mini" and key not in ("CT","T"):
+            if key in ("CT", "T"):
+                with self.condition:
+                    previous = (self.overlay or {}).get("devices", {}).get(device)
+                    seconds = settings["teamMs"] / 1000 if settings["enabled"] else 0
+                    self.carry(track, previous, now, seconds)
+            elif device != "mx-keys-mini":
                 with self.condition:
                     manager = self.managers[device]
                     team = manager.local_team or "CT"

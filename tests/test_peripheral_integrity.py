@@ -14,7 +14,7 @@ from backend.domain import ApiError
 from backend.light_sync import DEFAULT
 from backend.service import DeviceService
 from backend.tests.test_service import RecordingHardware
-from desktop.tray import BatteryAlerts
+from backend.battery_events import BatteryEvents
 from hardware import DPI_BUTTON_MAPPINGS, DeviceError, PeripheralAPI
 from hardware.runtime import HardwareManager
 from tests.test_real_integration import SyntheticAutomation, SyntheticHardware
@@ -231,6 +231,21 @@ class IntegrityTests(unittest.TestCase):
         m.sync_player.configure(DEFAULT)
         self.assertIn(('aerox-3','top_color','#112233'),[c.args for c in m._writer.set_setting.call_args_list])
 
+    def test_reported_dpi_drift_restores_only_current_profile_dpi(self):
+        hardware = RecordingHardware()
+        service = self.service(mode='hardware', provider=hardware)
+        service.update('aerox-3', {'dpi': 800, 'lightingBrightness': 60})
+        service.restore_settings()
+        hardware.applied.clear()
+        service.restore_settings()
+        self.assertFalse(any('aerox-3' in update for update in hardware.applied))
+        devices = hardware.devices()
+        next(d for d in devices if d.id == 'aerox-3').telemetry.update(reportedDpi=1600, dpiNeedsRestore=True)
+        with patch.object(hardware, 'devices', return_value=devices):
+            service.restore_settings()
+        self.assertEqual([item for item in hardware.applied if 'aerox-3' in item],
+                         [{'aerox-3': {'dpi': 800}}])
+
     def test_07_clear_retries_defaults_after_restart(self):
         hardware = SyntheticHardware()
         service = self.service(provider=hardware,automation_service=SyntheticAutomation())
@@ -243,12 +258,15 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual(hardware.routed[-1],('aerox-3','dpi','default'))
 
     def test_08_exit_releases_only_software_routing(self):
-        for mode, expected in [('action',['action','dpi']),('disabled',['disabled'])]:
+        for mode, expected in [('action',['dpi_pair','dpi']),('disabled',['dpi'])]:
             manager = self.manager()
-            manager.set_aerox_dpi_button(mode)
+            manager.dpi_events.target = 800
+            manager.dpi_events.path = b'event'
+            with patch.object(manager.dpi_events, 'attach'), patch('hardware.aerox_dpi.hid_interfaces'):
+                manager.set_aerox_dpi_button(mode)
             manager.close()
-            self.assertEqual([c.args[-1] for c in manager._writer.set_setting.call_args_list],
-                             [DPI_BUTTON_MAPPINGS[item] for item in expected])
+            self.assertEqual([c.args for c in manager._writer.set_setting.call_args_list],
+                             [('aerox-3', setting, 800) for setting in expected])
 
     def test_09_failed_create_preserves_committed_list_and_state(self):
         service = self.service()
@@ -354,10 +372,10 @@ class IntegrityTests(unittest.TestCase):
 
     def test_17_charging_suppresses_low_alert(self):
         device = dict(id='mouse',name='mouse',connection='connected',batteryPercent=12,telemetry={'charging':True})
-        alerts = BatteryAlerts()
+        alerts = BatteryEvents()
         self.assertEqual(alerts.update([device]),[])
         device['telemetry']['charging'] = False
-        self.assertEqual(alerts.update([device]),[('mouse',12)])
+        self.assertEqual([e.event for e in alerts.update([device])], ['unplugged'])
 
 class InterfaceIntegrityTests(unittest.TestCase):
     def setUp(self):

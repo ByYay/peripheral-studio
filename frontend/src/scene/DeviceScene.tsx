@@ -574,7 +574,7 @@ export function DeviceScene({
   return <SceneBoundary message={labels.unavailable}>
     <Canvas frameloop="demand" dpr={[1, 1.75]} shadows="soft"
       camera={{ fov: (SCENE_FOV * 180) / Math.PI, near: 0.1, far: 120, position: [0, 3, 10], aspect: 1 }}
-      gl={{ antialias: true, alpha: false, powerPreference: 'high-performance' }}
+      gl={{ antialias: true, alpha: false }}
       style={{ width: '100%', height: '100%', touchAction: 'none', display: 'block' }}
       fallback={<div role="status">{labels.webgl}</div>}
       onCreated={({ gl }) => gl.domElement.addEventListener('webglcontextlost', () => contextLost.current?.())}

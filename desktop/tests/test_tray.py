@@ -1,12 +1,16 @@
 import threading
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from desktop.tray import TrayController
 
 
 class TrayMenuTests(unittest.TestCase):
+    def setUp(self):
+        # These menu tests never run the native loop that unregisters its HWND class.
+        self.enterContext(patch("desktop.tray_icon.WindowsTrayIcon._register_class", return_value=0))
+
     def tray(self, autostart):
         # The icon is built but never run: no tray icon appears.
         return TrayController(Mock(), lambda: [], read_language=lambda: "tr", autostart=autostart)

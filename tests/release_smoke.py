@@ -52,6 +52,92 @@ def app_windows(tray=False):
     return found
 
 
+def check_battery_indicators(page, hwnd):
+    def wait_for_icons(expected):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            present = []
+            for uid in range(4):
+                identity = IconIdentifier(ctypes.sizeof(IconIdentifier), hwnd, uid)
+                if ctypes.windll.shell32.Shell_NotifyIconGetRect(ctypes.byref(identity), ctypes.byref(wintypes.RECT())) == 0:
+                    present.append(uid)
+            bar = ctypes.windll.user32.FindWindowW("Shell_TrayWnd", None)
+            strip = None
+            visible = False
+            while True:
+                strip = ctypes.windll.user32.FindWindowExW(bar, strip, "STATIC", "Peripheral Studio Battery")
+                if not strip:
+                    break
+                owner = wintypes.DWORD()
+                ctypes.windll.user32.GetWindowThreadProcessId(strip, ctypes.byref(owner))
+                if owner.value == process.pid and ctypes.windll.user32.IsWindowVisible(strip):
+                    rect = wintypes.RECT()
+                    ctypes.windll.user32.GetWindowRect(strip, ctypes.byref(rect))
+                    dpi = ctypes.windll.user32.GetDpiForWindow(bar)
+                    assert abs((rect.right - rect.left) - round(3 * 58 * dpi / 96)) <= 1
+                    assert ctypes.windll.user32.GetWindowLongW(strip, -20) & 0x80000
+                    visible = True
+                    break
+            if present == [0] and visible == expected:
+                return
+            time.sleep(0.1)
+        raise AssertionError(f"Expected tray icons {expected}, found {present}")
+
+    settings = page.get_by_role("button", name="Settings", exact=True)
+    switch = page.get_by_role("switch", name="Show taskbar icons for batteries below 20%", exact=False)
+    settings.click()
+    expect(switch).to_be_checked()
+    wait_for_icons(True)
+    switch.click()
+    expect(switch).not_to_be_checked()
+    wait_for_icons(False)
+    page.reload()
+    settings.click()
+    expect(switch).to_be_enabled()
+    expect(switch).not_to_be_checked()
+    switch.click()
+    expect(switch).to_be_checked()
+    wait_for_icons(True)
+    osd = page.get_by_role("switch", name="Battery notifications (OSD)", exact=True)
+    sample = page.get_by_label("Test event")
+    expect(osd).to_be_visible()
+    osd.click()
+    expect(osd).not_to_be_checked()
+    expect(sample).to_be_disabled()
+    page.reload()
+    settings.click()
+    expect(osd).not_to_be_checked()
+    expect(sample).to_be_disabled()
+    osd.click()
+    expect(sample).to_be_enabled()
+    page.get_by_label("Test event").select_option("critical5")
+    active = ctypes.windll.user32.GetForegroundWindow()
+    page.get_by_role("button", name="Show test notification").click()
+    deadline = time.monotonic() + 4
+    overlay = 0
+    while time.monotonic() < deadline:
+        overlay = ctypes.windll.user32.FindWindowW("STATIC", "Peripheral Studio Battery OSD")
+        if overlay and ctypes.windll.user32.IsWindowVisible(overlay):
+            break
+        time.sleep(.05)
+    assert overlay and ctypes.windll.user32.IsWindowVisible(overlay)
+    style = ctypes.windll.user32.GetWindowLongW(overlay, -20)
+    assert style & 0x080800a0 == 0x080800a0
+    assert ctypes.windll.user32.GetForegroundWindow() == active
+    deadline = time.monotonic() + 5
+    positions = set()
+    primary = ctypes.windll.user32.MonitorFromWindow(None, 1)
+    while ctypes.windll.user32.IsWindow(overlay) and time.monotonic() < deadline:
+        rect = wintypes.RECT()
+        if ctypes.windll.user32.GetWindowRect(overlay, ctypes.byref(rect)):
+            assert ctypes.windll.user32.MonitorFromRect(ctypes.byref(rect), 0) == primary
+            positions.add((rect.left, rect.top))
+        time.sleep(.04)
+    assert len(positions) == 1, positions
+    assert not ctypes.windll.user32.IsWindow(overlay)
+    settings.click()
+
+
 def close_window():
     # WM_CLOSE from another process (like Task Manager) quits the app.
     for hwnd in app_windows():
@@ -86,13 +172,40 @@ def connect(p, process):
     raise AssertionError(f'Packaged WebView did not start; exit={process.poll()}')
 
 
-def check_close_button_closes_webview(process, env, data):
+def check_close_button_closes_webview(process, env, data, page):
+    from http.client import HTTPConnection
+    from urllib.parse import urlsplit
+    api_port = urlsplit(page.url).port
+    token = page.evaluate("sessionStorage.getItem('upm-session-token')")
+
     ctypes.windll.user32.PostMessageW(visible_windows()[0], 0x0112, 0xF060, 0)  # SC_CLOSE: the title-bar close button
     deadline = time.monotonic() + 15
     while (app_windows() or webviews(process)) and time.monotonic() < deadline:
         time.sleep(0.3)
     assert process.poll() is None, 'The close button must keep the app running in the tray'
     assert not app_windows() and not webviews(process), 'Closing the window must end its WebView2 processes'
+    connection = HTTPConnection('127.0.0.1', api_port, timeout=4)
+    try:
+        for event in ('charging', 'full'):
+            connection.request('POST', '/api/v1/battery-osd/test', json.dumps({'event': event}),
+                               {'X-UPM-Token': token, 'Content-Type': 'application/json'})
+            response = connection.getresponse()
+            assert response.status == 200 and json.loads(response.read()) == {'queued': True}
+    finally:
+        connection.close()
+    handles = set()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        hwnd = ctypes.windll.user32.FindWindowW('STATIC', 'Peripheral Studio Battery OSD')
+        if hwnd and ctypes.windll.user32.IsWindowVisible(hwnd):
+            owner = wintypes.DWORD()
+            ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value == process.pid:
+                handles.add(hwnd)
+        elif len(handles) == 2:
+            break
+        time.sleep(.1)
+    assert len(handles) == 2 and not app_windows() and not webviews(process)
     launch_again(env, data)
 
 
@@ -156,6 +269,7 @@ if __name__ == '__main__':
                     raise SystemExit(0)
                 expect(page.locator('.device-card')).to_have_count(3, timeout=20000)
                 expect(page.locator('canvas')).to_be_visible()
+                check_battery_indicators(page, icons[0])
                 assert page.locator('.device-card strong').all_inner_texts() == ['Logitech G733', 'Logitech MX Keys Mini', 'SteelSeries Aerox 3 Wireless']
                 page.get_by_role('button', name='SteelSeries Aerox 3 Wireless').click()
                 expect(page.locator('.focus-bar')).to_be_visible()
@@ -199,7 +313,7 @@ if __name__ == '__main__':
                 expect(page.locator('.status-message')).to_contain_text('Settings applied')
                 page.screenshot(path=str(root / '.test-artifacts' / 'release.png'), full_page=True)
                 gpu = renderer(page)
-                check_close_button_closes_webview(process, env, data)
+                check_close_button_closes_webview(process, env, data, page)
                 page = connect(p, process)
                 expect(page.locator('canvas')).to_have_count(1, timeout=20000)
                 close_window()
@@ -214,4 +328,5 @@ if __name__ == '__main__':
                     pass
             # A one-file EXE runs the app in a child process; terminating only the
             # bootloader would leave the app (and its 3D scene) running.
-            subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], capture_output=True)
+            if process.poll() is None:
+                subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], capture_output=True)

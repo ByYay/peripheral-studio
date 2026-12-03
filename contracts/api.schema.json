@@ -28,6 +28,9 @@
         "batteryPercent":{"type":["integer","null"],"minimum":0,"maximum":100},
         "status":{"type":"object","properties":{"code":{"type":"string"},"message":{"type":"string"}}},
         "telemetry":{"type":"object","properties":{
+          "reportedDpi":{"type":"integer","minimum":100,"maximum":18000,"description":"Last active preset reported by this mouse connection"},
+          "dpiReportedAt":{"type":"string","format":"date-time"},
+          "dpiNeedsRestore":{"type":"boolean","description":"Observed preset table differs from the applied target"},
           "lastWrite":{"enum":["sent","acknowledged","readback","pending"]},
           "batteryMillivolts":{"type":"integer","description":"Battery percent is estimated from this measured voltage"},
           "writeVerification":{"enum":["readback","acknowledged"],"description":"readback: applied settings are confirmed by reading the device; acknowledged: commands are sent but the device cannot report settings back"},
@@ -98,17 +101,21 @@
     {"method":"POST","path":"/api/v1/profiles/{id}/activate","request":"{}","response":"{devices: Device[], profile: Profile, profileState: ProfileState}","note":"a main profile becomes the chosen one and sets aside automatic profiles active now until their trigger ends; hardware devices that are off get the settings when they come back"},
     {"method":"DELETE","path":"/api/v1/profiles/{id}","response":"{profiles: Profile[], profileState: ProfileState}","errors":"404 profile_not_found, 409 main_profile_in_use (the chosen main profile while other profiles exist)"},
     {"method":"DELETE","path":"/api/v1/data","response":"{profiles: [], assignments: AssignmentState, profileState: ProfileState}","note":"deletes profiles, saved device settings and key assignments (controls get their own function back); the language choice stays; devices keep their current state"},
-    {"method":"GET","path":"/api/v1/preferences","response":"{language: 'tr' | 'en', startWithWindows?: boolean, mouseLightIdle?: boolean, mouseIdleMinutes?: positive integer}","note":"language defaults to the Windows display language; absent mouseLightIdle means off"},
-    {"method":"PUT","path":"/api/v1/preferences","request":"{language?: 'tr' | 'en', startWithWindows?: boolean, mouseLightIdle?: boolean, mouseIdleMinutes?: positive integer} or {language, languageSession, languageSequence}","response":"same as GET /api/v1/preferences","errors":"400 invalid_preferences, 409 autostart_unavailable, 500 autostart_failed|mouse_idle_unavailable"},
-    {"method":"GET","path":"/api/v1/automation","response":"{status, controls: string[], keys: string[], buttons: string[], profileId: string | null, bindings: {[control]: Action}}","availability":"desktop hardware mode; otherwise 409 automation_unavailable"},
-    {"method":"PUT","path":"/api/v1/automation/bindings","request":"{profileId: string, bindings: {[control]: Action}} (replaces all; disables automation)","response":"same as GET /api/v1/automation","maxBodyBytes":524288},
-    {"method":"POST","path":"/api/v1/automation/{enable|disable|recording/start|recording/cancel}","request":"{}","response":"{status}"},
-    {"method":"POST","path":"/api/v1/automation/execute","request":"{control: string}","response":"{status}"},
-    {"method":"POST","path":"/api/v1/automation/recording/stop","request":"{}","response":"{status, events: InputEvent[]}"}
-  ],
-  "x-automation": {
-    "Action":"{kind: shortcut|remap|macro|url|application|script|profile, target?: string, keys?: string[], events?: InputEvent[]}",
-    "InputEvent":"{kind: key_down|key_up|button_down|button_up|wait, value: string, delay: seconds}",
-    "errors":"400 invalid input, 403 not enabled/permitted, 409 busy or unavailable; script approval exists only in the native desktop dialog"
-  }
+    {"method":"POST","path":"/api/v1/battery-osd/test","request":"{event: charging | unplugged | full | low20 | low10 | critical5}","response":"{queued: true}","errors":"400 invalid_preferences, 409 osd_unavailable"},
+    {"method":"GET","path":"/api/v1/preferences","response":"{language: 'tr' | 'en', startWithWindows?: boolean, batteryOsd?: {enabled, charging, unplugged, full, low20, low10, critical5: boolean}, trayBatteryIndicators?: boolean, mouseLightIdle?: boolean, mouseIdleMinutes?: positive integer}","note":"language defaults to the Windows display language; absent mouseLightIdle means off; trayBatteryIndicators defaults to on"},
+    {"method":"PUT","path":"/api/v1/preferences","request":"{language?: 'tr' | 'en', startWithWindows?: boolean, batteryOsd?: {enabled, charging, unplugged, full, low20, low10, critical5: boolean}, trayBatteryIndicators?: boolean, mouseLightIdle?: boolean, mouseIdleMinutes?: positive integer} or {language, languageSession, languageSequence}","response":"same as GET /api/v1/preferences","errors":"400 invalid_preferences, 409 autostart_unavailable, 500 autostart_failed|mouse_idle_unavailable"},
+    {"method":"GET","path":"/api/v1/snapshot","response":"Device, profile, assignment and lighting state; unchanged profiles may be omitted when X-UPM-Profiles-Version matches profilesVersion"},
+    {"method":"GET","path":"/api/v1/cs2","response":"CS2 profile and connection status"},
+    {"method":"PUT","path":"/api/v1/cs2","request":"Validated CS2 profile settings","response":"CS2 profile and connection status"},
+    {"method":"GET","path":"/api/v1/cs2/live","response":"Current live lighting revision and device tracks"},
+    {"method":"POST","path":"/api/v1/cs2/select","request":"{active: boolean}","response":"CS2 profile and connection status"},
+    {"method":"POST","path":"/api/v1/cs2/preview","request":"{device, event, profile}","response":"Preview animation track"},
+    {"method":"GET","path":"/api/v1/assignments","response":"AssignmentState"},
+    {"method":"PUT","path":"/api/v1/assignments/{deviceId}/{control}","request":"Device action (default, disabled, open, url, media or shortcut)","response":"AssignmentState"},
+    {"method":"GET","path":"/api/v1/light-sync","response":"Lighting configuration"},
+    {"method":"PUT","path":"/api/v1/light-sync","request":"Validated lighting configuration","response":"Lighting configuration"},
+    {"method":"POST","path":"/api/v1/dialogs/open-file","request":"{}","response":"{path: string | null}"},
+    {"method":"GET","path":"/api/v1/mouse-acceleration","response":"{enabled: boolean}"},
+    {"method":"PUT","path":"/api/v1/mouse-acceleration","request":"{enabled: boolean}","response":"{enabled: boolean}"}
+  ]
 }

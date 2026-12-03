@@ -9,6 +9,7 @@ import logging
 import mimetypes
 from pathlib import Path
 import secrets
+import threading
 from urllib.parse import unquote, urlsplit
 
 from .domain import ApiError
@@ -24,6 +25,26 @@ LOGGER = logging.getLogger(__name__)
 class LocalServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
+
+    def __init__(self, *args, **kwargs):
+        self._capacity = threading.BoundedSemaphore(24)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._capacity.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._capacity.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._capacity.release()
 
     def server_bind(self):
         # Windows SO_REUSEADDR can allow a second server to hijack a bound port.
@@ -43,7 +64,7 @@ def create_server(host="127.0.0.1", port=0, data_dir=None, token=None, static_di
     if not isinstance(token, str) or not token or not token.isascii():
         raise ValueError("Token must be a nonempty ASCII string.")
     service = DeviceService(data_dir, provider, mode=mode, automation_service=automation_service, pick_file=pick_file,
-                            autostart=autostart)
+                            autostart=autostart, recover_stores=True)
     static_root = Path(static_dir).resolve() if static_dir is not None else None
 
     class Handler(BaseHTTPRequestHandler):
@@ -75,7 +96,7 @@ def create_server(host="127.0.0.1", port=0, data_dir=None, token=None, static_di
             if origin and origin in self._allowed_origins():
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-UPM-Token, X-UPM-Profile")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-UPM-Token, X-UPM-Profile, X-UPM-Profiles-Version")
                 self.send_header("Access-Control-Allow-Methods", "GET, PATCH, POST, PUT, DELETE, OPTIONS")
             self.end_headers()
             if self.command != "HEAD":
@@ -159,6 +180,9 @@ def create_server(host="127.0.0.1", port=0, data_dir=None, token=None, static_di
                         raise ApiError(404, "not_found", "Route not found.")
                     self._respond(204)
                     return
+                if service.profile_recovery and self.command not in ("GET", "HEAD") and path not in (
+                        "/api/v1/battery-osd/test", "/api/v1/preferences"):
+                    raise ApiError(409, "store_recovery", "Profile storage needs repair.")
                 parts = path.strip("/").split("/")
                 if self.command == "GET" and path == "/api/v1/health":
                     self._json(200, {"status": "ok", "mode": service.mode, "apiVersion": 1,
@@ -166,11 +190,7 @@ def create_server(host="127.0.0.1", port=0, data_dir=None, token=None, static_di
                                      **({"cs2Enabled": True} if service.mode == "hardware" and service.cs2.settings["enabled"] else {}),
                                      **({"lightingDelivery": service.lighting_delivery()} if service.mode == "hardware" else {})})
                 elif self.command == "GET" and path == "/api/v1/snapshot":
-                    # Read the revision first so a change during collection triggers the next refresh.
-                    with service._lock:
-                        self._json(200, {"mode": service.mode, "devicesRevision": service.devices_revision,
-                                         "lighting": service.light_sync(), "devices": service.devices(), "profiles": service.profiles(),
-                                         "profileState": service.profile_state(), "assignments": service.automation.state()})
+                    self._json(200, service.snapshot(self.headers.get("X-UPM-Profiles-Version")))
                 elif self.command == "GET" and path == "/api/v1/devices":
                     self._json(200, {"devices": service.devices()})
                 elif self.command == "PATCH" and len(parts) == 5 and parts[:3] == ["api", "v1", "devices"] and parts[4] == "settings":
@@ -217,6 +237,8 @@ def create_server(host="127.0.0.1", port=0, data_dir=None, token=None, static_di
                     self._json(200, service.cs2.live(int(parsed.query) if parsed.query.isdecimal() and len(parsed.query) < 12 else None))
                 elif path == "/api/v1/light-sync" and self.command in ("GET", "PUT"):
                     self._json(200, service.light_sync() if self.command == "GET" else service.set_light_sync(self._body(), expected_profile=self.headers.get("X-UPM-Profile", ...) or None))
+                elif self.command == "POST" and path == "/api/v1/battery-osd/test":
+                    self._json(200, service.test_osd(self._body()))
                 elif self.command == "GET" and path == "/api/v1/preferences":
                     self._json(200, service.preferences())
                 elif self.command == "PUT" and path == "/api/v1/preferences":

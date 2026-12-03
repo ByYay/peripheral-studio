@@ -46,16 +46,17 @@ class PeripheralAPI:
         self._lock = _aerox_io_lock
 
     def catalog(self):
+        """Capabilities of this low-level writer. HardwareManager discovers the full desktop feature set."""
         return [
             {"id": "aerox-3", "backend": "rivalcfg", "verification": "upstream-only",
              "settings": ["dpi", "polling_rate", "top_color", "middle_color",
                           "bottom_color", "sleep_timer", "dim_timer"], "battery": True},
             {"id": "g733", "backend": "headsetcontrol", "verification": "blocked",
              "settings": [], "battery": False,
-             "reason": "Backend integration pending installed executable and schema verification; upstream supports battery, lights toggle and sidetone, not RGB color."},
+             "reason": "Use HardwareManager for G733 HID++ telemetry and lighting."},
             {"id": "mx-keys-mini", "backend": "hid++", "verification": "blocked",
              "settings": [], "battery": False,
-             "reason": "Windows transport and device feature discovery not verified; Solaar is Linux-specific."},
+             "reason": "Use HardwareManager for keyboard HID++ discovery and backlight."},
         ]
 
     def _open(self, device_id):
@@ -93,7 +94,8 @@ class PeripheralAPI:
                 mouse.close()
 
     def set_setting(self, device_id, setting, value=None):
-        method = self._validate(setting, value)
+        paired = setting == "dpi_pair"
+        method = self._validate("dpi" if paired else setting, value)
         if not self.allow_unverified_writes:
             raise DeviceError("hardware_writes_disabled_pending_verification")
         # Aerox exposes a write-only full map. The vendor encoder resets every
@@ -103,12 +105,19 @@ class PeripheralAPI:
         with self._lock:
             mouse = self._open(device_id)
             try:
-                if setting == "rainbow_effect":
-                    reply = getattr(mouse, method)()
+                if setting in ("dpi", "dpi_pair"):
+                    # The waking receiver may return an idle marker or a stale reply.
+                    # Resending this absolute preset table is idempotent and uses the normal HID delay.
+                    for _ in range(3):
+                        reply = getattr(mouse, method)([value, value] if paired else value)
+                        if reply is None or (reply and reply[0] == 0x6d):
+                            break
+                    else:
+                        raise DeviceError("Mouse did not acknowledge the command")
                 else:
-                    reply = getattr(mouse, method)(value)
-                if reply is not None and not reply:
-                    raise DeviceError("Mouse did not acknowledge the command")
+                    reply = getattr(mouse, method)() if setting == "rainbow_effect" else getattr(mouse, method)(value)
+                    if reply is not None and not reply:
+                        raise DeviceError("Mouse did not acknowledge the command")
                 return {"id": device_id, "setting": setting, "requested": value,
                         "status": "sent" if reply is None else "acknowledged", "readback_verified": False}
             finally:

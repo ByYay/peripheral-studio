@@ -2,7 +2,7 @@
 
 import logging
 from pathlib import Path
-import time
+from backend.battery_events import BatteryEvents, BatteryEvent
 from threading import Event
 
 from .strings import text
@@ -10,40 +10,6 @@ from .strings import text
 
 LOGGER = logging.getLogger(__name__)
 ICON = Path(__file__).parent / "assets" / "upm.ico"  # drawn by packaging/make_icon.py
-
-
-class BatteryAlerts:
-    """Hysteresis and cooldown prevent repeated alerts on every refresh."""
-
-    def __init__(self, clock=time.monotonic, cooldown=300):
-        self.clock = clock
-        self.cooldown = cooldown
-        self.low = set()
-        self.last_alert = {}
-
-    def update(self, devices):
-        alerts = []
-        connected = set()
-        for device in devices:
-            identity = device.get("id")
-            if not isinstance(identity, str) or device.get("connection") != "connected":
-                continue
-            connected.add(identity)
-            level = device.get("batteryPercent")
-            if type(level) is not int or not 0 <= level <= 100:
-                continue
-            if level > 25:
-                self.low.discard(identity)
-            elif (device.get("telemetry") or {}).get("charging") is True:
-                self.low.discard(identity)
-            elif level <= 20 and identity not in self.low:
-                now = self.clock()
-                if now - self.last_alert.get(identity, float("-inf")) >= self.cooldown:
-                    alerts.append((str(device.get("name", identity)), level))
-                    self.last_alert[identity] = now
-                    self.low.add(identity)
-        self.low.intersection_update(connected)
-        return alerts
 
 
 class TrayController:
@@ -57,7 +23,9 @@ class TrayController:
         self.read_devices = read_devices
         self.hardware = hardware
         self.read_language = read_language
-        self.alerts = BatteryAlerts()
+        self.keyboard_alerts = BatteryEvents(grace_seconds=15)
+        self.alerts = BatteryEvents(grace_seconds=15)
+        self._battery_indicators = True
         self.stopped = Event()
         self._check = Event()  # a device came back: check batteries now
         self.ready = Event()
@@ -109,6 +77,27 @@ class TrayController:
     def set_mouse_idle(self, set_dark, minutes=30):
         self.icon.set_mouse_idle(set_dark, minutes)
 
+    def set_battery_indicators(self, enabled):
+        self._battery_indicators = enabled
+        self.check_now()
+
+    def battery_sample(self, devices):
+        # Driven by the existing presence worker independently of tray icon refresh.
+        self._submit_battery(self.alerts, devices)
+
+    def keyboard_battery_sample(self, devices):
+        self._submit_battery(self.keyboard_alerts, devices)
+
+    def _submit_battery(self, tracker, devices):
+        for event in tracker.update(devices):
+            if not self.stopped.is_set():
+                self.icon.osd.submit(event, self.read_language())
+
+    def test_osd(self, event):
+        level = {"charging": 56, "unplugged": 64, "full": 100, "low20": 20, "low10": 10, "critical5": 5}[event]
+        name = "Örnek fare" if self.read_language() == "tr" else "Test mouse"
+        return self.icon.osd.submit(BatteryEvent(event, name, "mouse", level), self.read_language())
+
     def _monitor(self, icon):
         while not self.stopped.is_set():
             try:
@@ -127,19 +116,20 @@ class TrayController:
         self.ready.set()
         failed = False
         while not self.stopped.is_set():
-            if self.hardware:
-                try:
-                    for name, level in self.alerts.update(self.read_devices()):
-                        if icon.HAS_NOTIFICATION and not self.stopped.is_set():
-                            icon.notify(self._text("battery.message", name=name, level=level),
-                                        self._text("battery.title"))
-                    failed = False
-                except Exception as exc:
-                    if not failed:
-                        LOGGER.warning("Tray battery refresh failed (%s)", type(exc).__name__)
-                    failed = True
-            self._check.wait(60)
             self._check.clear()
+            if self.stopped.is_set():
+                break
+            try:
+                if not self._battery_indicators:
+                    icon.update_batteries([])
+                else:
+                    icon.update_batteries(self.read_devices(), simulation=not self.hardware)
+                failed = False
+            except Exception as exc:
+                if not failed:
+                    LOGGER.warning("Tray battery refresh failed (%s)", type(exc).__name__)
+                failed = True
+            self._check.wait(60)
 
     def check_now(self):
         self._check.set()

@@ -22,7 +22,7 @@ from .lifecycle import WindowLifecycle
 from .power import WakeWatcher, register_restart
 from .single_instance import SingleInstance
 from .tray import TrayController
-from .actions import open_url, request_script_approval, script_interpreter
+from .actions import open_url
 from .autostart import Autostart
 from .mouse_acceleration import MouseAcceleration
 from .strings import text
@@ -88,11 +88,6 @@ def _serve(webview, static_dir: Path, data_dir: Path, mode: str, instance) -> No
         # Windows starts the app again after a crash or hang; a source checkout cannot be restarted.
         register_restart("--simulation" if mode == "simulation" else "")
 
-    # On hybrid-graphics laptops prefer the discrete GPU for the 3D scene.
-    browser_args = os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "")
-    if "--force_high_performance_gpu" not in browser_args:
-        os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = f"{browser_args} --force_high_performance_gpu".strip()
-
     token = secrets.token_urlsafe(32)
     automation = None
     if mode == "hardware":
@@ -100,8 +95,6 @@ def _serve(webview, static_dir: Path, data_dir: Path, mode: str, instance) -> No
         automation = WindowsAutomation(
             open_url=open_url,
             activate_profile=lambda identity: server.service.activate(identity),
-            request_script_approval=lambda review: request_script_approval(lifecycle.window, review, server.service.language()),
-            python_executable=script_interpreter(),
         )
     def pick_file():
         # Native Windows "Open" dialog; the browser side never sees the file system.
@@ -168,9 +161,17 @@ def _serve(webview, static_dir: Path, data_dir: Path, mode: str, instance) -> No
             if window is not None:
                 window.set_title(window_title(mode, language))
 
+        def configure_osd(options):
+            tray.icon.osd.configure(options)
+            if mode == "hardware":
+                server.service.provider.manager.watch_keyboard_battery(tray.keyboard_battery_sample if options["enabled"] else None)
+                server.service.provider.manager.watch_batteries(tray.battery_sample if options["enabled"] else None)
+
+        server.service.bind_osd(configure_osd, tray.test_osd)
+        server.service.bind_battery_indicators(tray.set_battery_indicators)
         server.service.add_preference_listener(apply_language)
         server.service.add_device_listener(tray.check_now)  # low-battery alert for a device that came back
-        if mode == 'hardware':
+        if mode == 'hardware' and not server.service.profile_recovery:
             def configure_mouse_idle(enabled, minutes):
                 tray.set_mouse_idle(server.service.set_mouse_light_idle if enabled else None, minutes)
             server.service.bind_mouse_idle(configure_mouse_idle)

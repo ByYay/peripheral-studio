@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { activateProfile, clearData, createProfile, deleteProfile, gameLive, getSnapshot, getHealth, lightSync, mouseAcceleration, getPreferences, getProfiles, pickFile, saveAssignment, savePreferences, saveIdleMinutes, saveMouseLightIdle, saveStartWithWindows, updateProfile, updateSettings, type Assignment, type AssignmentState, type ProfileList } from './api';
-import { deviceColorEffects, nativeEffectSeconds, type Device, type DeviceColorEffect, type Language, type LightSync, type GameLive, type GamePreview, type Profile, type ProfileState, type Settings, type Trigger } from './types';
+import { activateProfile, clearData, createProfile, deleteProfile, gameLive, getSnapshot, getHealth, lightSync, mouseAcceleration, getPreferences, getProfiles, pickFile, saveAssignment, savePreferences, saveIdleMinutes, saveMouseLightIdle, saveTrayBatteryIndicators, saveBatteryOsd, previewBatteryOsd, saveStartWithWindows, updateProfile, updateSettings, type Assignment, type AssignmentState, type ProfileList } from './api';
+import { deviceColorEffects, nativeEffectSeconds, type Device, type Preferences, type DeviceColorEffect, type Language, type LightSync, type GameLive, type GamePreview, type Profile, type ProfileState, type Settings, type Trigger } from './types';
 import { gameFrame, gameTime, setGameClock } from './gameFrame';
 import { DEVICE_PARTS, DeviceScene } from './scene';
 import { Icon, type IconName } from './ui/Icon';
@@ -8,12 +8,13 @@ import { AssignmentPanel, Battery, GeneralPanel, LightingPanel, controlOf, partL
 import { LIGHT_ZONES } from './scene/lighting';
 import { SyncControls } from './ui/SyncControls';
 import { ProfilesMenu } from './ui/ProfilesMenu';
-import { I18nContext, LocalizedError, createI18n, errorText, formatPercent, initialLanguage, languageNames, languages, useI18n, type MessageKey } from './i18n';
+import { I18nContext, LocalizedError, createI18n, errorText, formatPercent, initialLanguage, languageNames, languages, type MessageKey } from './i18n';
 import './styles.css';
 
 type Notice = { key: MessageKey; values?: Record<string, string | number> };
 type Inset = { right: number; bottom: number };
 type DeviceId = keyof typeof DEVICE_PARTS;
+const osdEvents = ['charging', 'unplugged', 'full', 'low20', 'low10', 'critical5'] as const;
 const deviceOrder: DeviceId[] = ['g733', 'mx-keys-mini', 'aerox-3'];
 const deviceIcons: Record<Device['kind'], IconName> = { keyboard: 'keyboard', headset: 'headset', mouse: 'mouse' };
 // Shown in 3D only when no lighting data is reported; labeled as simulated in the UI.
@@ -52,6 +53,12 @@ export function App() {
   const [startWithWindows, setStartWithWindows] = useState<boolean | undefined>(undefined);
   const [idleMinutes, setIdleMinutes] = useState(30);
   const [delivery, setDelivery] = useState<Record<string, string>>({});
+  const [osd, setOsd] = useState<Preferences['batteryOsd']>();
+  const [testEvent, setTestEvent] = useState<typeof osdEvents[number]>('charging');
+  function changeOsd(key: keyof NonNullable<Preferences['batteryOsd']>, enabled: boolean) {
+    if (osd) void perform(async () => setOsd((await saveBatteryOsd({ ...osd, [key]: enabled })).batteryOsd));
+  }
+  const [trayBatteryIndicators, setTrayBatteryIndicators] = useState<boolean>();
   const [mouseLightIdle, setMouseLightIdle] = useState<boolean>();
   // The desktop host sends upm:pause before it suspends a minimized window: dropping the 3D scene
   // then frees its GPU memory; upm:resume rebuilds it.
@@ -61,6 +68,7 @@ export function App() {
   const rebuildScene = useCallback(() => { window.setTimeout(() => setSceneGeneration(value => value + 1), 1000); }, []);
   const [edits, setEdits] = useState<Settings>({});
   const draftProfile = useRef<string | null | undefined>(undefined);
+  const [profileRecovery, setProfileRecovery] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
@@ -73,8 +81,6 @@ export function App() {
   const revision = useRef<number | undefined>(undefined);
   const generation = useRef(0);
   const activeId = useRef<string | null | undefined>(undefined);
-  const lowBatteries = useRef(new Set<Device['id']>());
-  const lastBatteryAlert = useRef(new Map<string, number>());
   const languageChosen = useRef(false);
   const savedLanguage = useRef(language);
   const languageEdit = useRef(0);
@@ -127,7 +133,11 @@ export function App() {
       const id = ++sequence;
       try {
         const value = await getPreferences();
-        if (current && id === sequence && !requestLock.current) setStartWithWindows(value.startWithWindows);
+        if (current && id === sequence && !requestLock.current) {
+          setStartWithWindows(value.startWithWindows);
+          setOsd(value.batteryOsd);
+          setTrayBatteryIndicators(value.trayBatteryIndicators ?? true);
+        }
       } catch { /* Retry on the next focus or poll. */ }
     };
     void read();
@@ -176,6 +186,7 @@ export function App() {
       if (quiet && (started !== generation.current || requestLock.current)) return;
       if (!quiet) setError(null);
       setMode(snapshot.mode);
+      setProfileRecovery(!!snapshot.profileRecovery);
       setSync(snapshot.lighting);
       if (draftProfile.current !== undefined && draftProfile.current !== snapshot.profileState.activeProfileId) {
         setEdits({}); setPendingEffect(undefined); draftProfile.current = undefined;
@@ -185,27 +196,9 @@ export function App() {
       const previousActive = activeId.current;
       showProfiles(snapshot);
       setDevices(nextDevices); setAssignments(nextAssignments);
-      const low: string[] = [];
-      const connected = new Set(nextDevices.filter(d => d.connection === 'connected' || d.connection === 'simulated').map(d => d.id));
-      const now = performance.now();
-      for (const id of lowBatteries.current) {
-        if (!connected.has(id)) lowBatteries.current.delete(id);
-      }
-      for (const item of nextDevices) {
-        const level = item.batteryPercent;
-        if (!connected.has(item.id) || level === null) continue;
-        if (level > 25 || isCharging(item)) lowBatteries.current.delete(item.id);
-        else if (level <= 20 && !lowBatteries.current.has(item.id)
-                 && now - (lastBatteryAlert.current.get(item.id) ?? -Infinity) >= 300_000) {
-          lowBatteries.current.add(item.id);
-          lastBatteryAlert.current.set(item.id, now);
-          low.push(item.name);
-        }
-      }
       const switched = snapshot.profileState.activeBy === 'rule' || snapshot.profileState.activeBy === 'main'
         ? snapshot.profiles.find(item => item.id === snapshot.profileState.activeProfileId) : undefined;
-      if (low.length) setNotice({ key: 'notice.lowBattery', values: { names: low.join(', ') } });
-      else if (quiet && previousActive !== undefined && switched && switched.id !== previousActive) setNotice({ key: 'notice.profileSwitched', values: { name: switched.name } });
+      if (quiet && previousActive !== undefined && switched && switched.id !== previousActive) setNotice({ key: 'notice.profileSwitched', values: { name: switched.name } });
       else if (!quiet) setNotice({ key: `notice.connected.${snapshot.mode}` });
     } catch (failure) { setError(failure); }
     finally {
@@ -223,11 +216,11 @@ export function App() {
   }, [notice]);
 
   async function perform(operation: () => Promise<void>) {
-    if (requestLock.current) return;
+    if (requestLock.current) return false;
     generation.current += 1;
     requestLock.current = true; setBusy(true); setError(null); setNotice(null);
-    try { await operation(); }
-    catch (failure) { setError(failure); }
+    try { await operation(); return true; }
+    catch (failure) { setError(failure); return false; }
     finally { requestLock.current = false; setBusy(false); }
   }
   const changes = useMemo(() => {
@@ -443,14 +436,14 @@ export function App() {
     catch (failure) { setError(failure); return null; }
   }
   async function saveProfile(name: string, trigger?: Trigger) {
-    await perform(async () => {
+    return perform(async () => {
       const { profile } = await createProfile(name, trigger);
       showProfiles(await getProfiles());  // the first automatic profile may also create a main one
       setNotice({ key: trigger ? 'notice.automaticSaved' : 'notice.profileSaved', values: { name: profile.name } });
     });
   }
   function saveRule(profile: Profile, trigger: Trigger) {
-    void perform(async () => {
+    return perform(async () => {
       await updateProfile(profile.id, { trigger });
       showProfiles(await getProfiles());
       setNotice({ key: 'notice.ruleSaved', values: { name: profile.name } });
@@ -513,7 +506,27 @@ export function App() {
     <header className="showroom-bar"><div className="wordmark">PERIPHERAL<span> / </span><span className="muted">STUDIO</span></div><div className="topbar-right"><button className={`chip-button ${profilesOpen ? 'active' : ''}`} aria-expanded={profilesOpen} onClick={() => { closeSettings(); setProfilesOpen(open => !open); }}><Icon name="profiles" size={14} />{game?.active ? 'Counter-Strike 2' : t('profiles.menu')}</button><button className={`chip-button ${settingsOpen ? 'active' : ''}`} aria-expanded={settingsOpen} onClick={() => { setProfilesOpen(false); if (settingsOpen) closeSettings(); else setSettingsOpen(true); }}><Icon name="sliders" size={14} />{t('settings.menu')}</button><div className="language-switch" role="group" aria-label={t('language.label')}>{languages.map(code => <button key={code} type="button" lang={code} aria-label={languageNames[code]} aria-pressed={language === code} className={language === code ? 'active' : ''} onClick={() => changeLanguage(code)}>{code.toUpperCase()}</button>)}</div><span className="simulation-badge"><i />{t(`badge.${mode}`)}</span></div></header>
     {settingsOpen && <div className="profiles-menu" role="dialog" aria-label={t('settings.menu')}>
       <div className="profiles-menu-head"><strong>{t('settings.title')}</strong><button className="text-button" onClick={closeSettings}>{t('action.close')}</button></div>
+      <label className="setting-switch"><input type="checkbox" role="switch" checked={trayBatteryIndicators === true}
+        disabled={busy || trayBatteryIndicators === undefined} onChange={event => {
+          const enabled = event.currentTarget.checked;
+          void perform(async () => {
+            const saved = await saveTrayBatteryIndicators(enabled);
+            setTrayBatteryIndicators(saved.trayBatteryIndicators ?? true);
+          });
+        }} />
+        <span><strong>{t('settings.trayBattery')}</strong><small>{t(mode === 'simulation' ? 'settings.trayBatteryDemo' : 'settings.trayBatteryHint')}</small></span>
+      </label>
       <label className="setting-switch"><input type="checkbox" role="switch" checked={startWithWindows === true} disabled={busy || startWithWindows === undefined} onChange={event => changeStartWithWindows(event.target.checked)} /><span><strong>{t('settings.startup')}</strong><small>{startWithWindows === undefined ? t('settings.startupUnavailable') : t('settings.startupHint')}</small></span></label>
+      {osd && <>
+        <label className="setting-switch"><input type="checkbox" role="switch" checked={osd.enabled} disabled={busy}
+          onChange={e => changeOsd('enabled', e.target.checked)} /><span><strong>{t('osd.title')}</strong></span></label>
+        {osdEvents.map(key => <label key={key} className="setting-switch"><input type="checkbox" checked={osd[key]}
+          disabled={busy || !osd.enabled} onChange={e => changeOsd(key, e.target.checked)} /><span>{t(`osd.${key}`)}</span></label>)}
+        <label className="control-label">{t('osd.sample')}<select disabled={busy || !osd.enabled} value={testEvent} onChange={e => setTestEvent(e.target.value as typeof testEvent)}>
+          {osdEvents.map(key => <option key={key} value={key}>{t(`osd.${key}`)}</option>)}</select></label>
+        <button className="chip-button" disabled={busy || !osd.enabled || !osd[testEvent]}
+          onClick={() => void perform(async () => { await previewBatteryOsd(testEvent); })}>{t('osd.test')}</button>
+      </>}
       <SyncControls enabled={sync?.enabled === true} disabled={busy || !sync || dirty} onChange={changeSync} />
       {dirty && <small>{t('sync.draft')}</small>}
       <label className="setting-switch"><input type="checkbox" role="switch" checked={mouseLightIdle === true}
@@ -539,9 +552,10 @@ export function App() {
           }} />
       </label>
     </div>}
-    {profilesOpen && <ProfilesMenu keyboardLevel={keyboardBacklight} onPreview={setGamePreview} live={game} onGameChange={setGameEnabled} profiles={profiles} state={profileState} busy={busy} dirty={dirty} onPickFile={assignments?.filePicker ? chooseFile : undefined} onActivate={applyProfile} onCreate={(name, trigger) => void saveProfile(name, trigger)} onSaveRule={saveRule} onDelete={removeProfile} onClearData={() => void eraseData()} onClose={() => setProfilesOpen(false)} />}
+    {profilesOpen && <ProfilesMenu keyboardLevel={keyboardBacklight} onPreview={setGamePreview} live={game} onGameChange={setGameEnabled} profiles={profiles} state={profileState} busy={busy} dirty={dirty} onPickFile={assignments?.filePicker ? chooseFile : undefined} onActivate={applyProfile} onCreate={saveProfile} onSaveRule={saveRule} onDelete={removeProfile} onClearData={() => void eraseData()} onClose={() => setProfilesOpen(false)} />}
 
     <div className="toast-stack">
+      {profileRecovery && <div className="status-message" role="alert">{language === 'tr' ? 'Profil deposu okunamadı. Veriler korundu. Profil dosyalarını onarıp uygulamayı yeniden başlatın.' : 'Profile storage could not be read. Your data has been preserved. Repair the profile files and restart.'}</div>}
       {Object.entries(delivery).filter(([, state]) => state !== 'sent').map(([id, state]) =>
         <div key={id} className="status-message" role="status">{devices.find(d => d.id === id)?.name ?? id} · {t(state === 'failed' ? 'lighting.failed' : state === 'retry' ? 'lighting.retry' : 'lighting.pending')}</div>)}
       {error !== null && <div className="error-banner" role="alert"><strong>{t('error.title')}</strong> {errorText(language, error)}<button className="text-button" onClick={() => void refresh()} disabled={busy}>{t('error.retry')}</button></div>}

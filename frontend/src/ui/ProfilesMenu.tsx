@@ -48,7 +48,7 @@ function RuleFields({ value, onChange, busy, onPickFile }: { value: Trigger; onC
 export function ProfilesMenu({ keyboardLevel, onPreview, live, onGameChange, profiles, state, busy, dirty, onPickFile, onActivate, onCreate, onSaveRule, onDelete, onClearData, onClose }: {
   keyboardLevel:number; onPreview: (value:GamePreview) => void; live: GameLive | null; onGameChange: (enabled: boolean) => void;
   profiles: Profile[]; state: ProfileState | null; busy: boolean; dirty: boolean; onPickFile?: () => Promise<string | null>;
-  onActivate: (profile: Profile) => void; onCreate: (name: string, trigger?: Trigger) => void; onSaveRule: (profile: Profile, trigger: Trigger) => void;
+  onActivate: (profile: Profile) => void; onCreate: (name: string, trigger?: Trigger) => Promise<boolean>; onSaveRule: (profile: Profile, trigger: Trigger) => Promise<boolean>;
   onDelete: (profile: Profile) => void; onClearData: () => void; onClose: () => void;
 }) {
   const { t } = useI18n();
@@ -70,7 +70,7 @@ export function ProfilesMenu({ keyboardLevel, onPreview, live, onGameChange, pro
     if (editing?.id === profile.id) return <div className="profile-edit" key={profile.id}>
       <strong>{profile.name}</strong>
       <RuleFields value={editing.trigger} onChange={next => setEditing({ id: profile.id, trigger: next })} busy={busy} onPickFile={onPickFile} />
-      <div className="footer-actions"><button className="button secondary" disabled={busy || !validTrigger(editing.trigger)} onClick={() => { onSaveRule(profile, editing.trigger); setEditing(null); }}><Icon name="check" size={16} />{t('profiles.saveRule')}</button><button className="text-button" onClick={() => setEditing(null)}>{t('action.cancel')}</button></div>
+      <div className="footer-actions"><button className="button secondary" disabled={busy || !validTrigger(editing.trigger)} onClick={async () => { if (await onSaveRule(profile, editing.trigger)) setEditing(null); }}><Icon name="check" size={16} />{t('profiles.saveRule')}</button><button className="text-button" onClick={() => setEditing(null)}>{t('action.cancel')}</button></div>
     </div>;
     const label = badge(profile);
     return <div className="profile-row" key={profile.id}>
@@ -95,7 +95,7 @@ export function ProfilesMenu({ keyboardLevel, onPreview, live, onGameChange, pro
     {profiles.length === 0 && <p className="empty-hint">{t('profiles.empty')}</p>}
     {section(t('profiles.main'), t('profiles.mainHint'), profiles.filter(profile => profile.kind === 'main'))}
     {section(t('profiles.automatic'), t('profiles.automaticHint'), profiles.filter(profile => profile.kind === 'automatic'))}
-    <form className="editor-stack compact" onSubmit={event => { event.preventDefault(); if (ready) { onCreate(name.trim(), kind === 'automatic' ? trigger : undefined); setName(''); setTrigger(defaultTrigger); } }}>
+    <form className="editor-stack compact" onSubmit={async event => { event.preventDefault(); if (ready && !busy && !dirty && await onCreate(name.trim(), kind === 'automatic' ? trigger : undefined)) { setName(''); setTrigger(defaultTrigger); } }}>
       <span className="field-label">{t('profiles.new')}</span>
       <div className="segmented" role="group" aria-label={t('profiles.kind')}>
         <button type="button" aria-pressed={kind === 'main'} disabled={busy} onClick={() => setKind('main')}>{t('profiles.kindMain')}</button>

@@ -2,7 +2,7 @@
 
 The desktop host supplies the action runner (automation.windows.WindowsAutomation)
 and a native file picker; simulation mode stores assignments without running them.
-Device-side routing (the Aerox DPI button sending F23, MX Keys keys diverted to the app)
+Device-side routing (Aerox CPI preset notifications, MX Keys keys diverted to the app)
 is applied through the provider; actions are executed only for controls that have an assignment.
 """
 
@@ -20,7 +20,7 @@ from .providers import G733_BUTTONS, MX_KEYS
 MAX_STORE_BYTES = 256 * 1024
 # Assignable controls per device and the runner trigger each one produces.
 CONTROLS = {"g733": {button: f"device:g733:{button}" for button in G733_BUTTONS}, "mx-keys-mini": {key: f"device:mx-keys-mini:{key}" for key in MX_KEYS},
-            "aerox-3": {"dpi": "key:F23"}}
+            "aerox-3": {"dpi": "device:aerox-3:dpi"}}
 MEDIA = {"play_pause": "MEDIA_PLAY_PAUSE", "next": "MEDIA_NEXT", "previous": "MEDIA_PREV",
          "volume_up": "VOLUME_UP", "volume_down": "VOLUME_DOWN", "mute": "VOLUME_MUTE"}
 SHORTCUTS = {"copy": ("LCTRL", "C"), "paste": ("LCTRL", "V"), "undo": ("LCTRL", "Z"), "redo": ("LCTRL", "Y"),
@@ -30,7 +30,8 @@ FIELDS = {"default": set(), "disabled": set(), "open": {"path"}, "url": {"url"},
 
 
 def validate_action(raw: Any) -> dict[str, str]:
-    if not isinstance(raw, dict) or raw.get("type") not in FIELDS or set(raw) != {"type"} | FIELDS[raw["type"]]:
+    if (not isinstance(raw, dict) or not isinstance(raw.get("type"), str) or raw["type"] not in FIELDS
+            or set(raw) != {"type"} | FIELDS[raw["type"]] or not all(isinstance(v, str) for v in raw.values())):
         raise ApiError(400, "invalid_action", "Unsupported action.")
     action = dict(raw)
     kind = action["type"]
@@ -43,7 +44,12 @@ def validate_action(raw: Any) -> dict[str, str]:
             raise ApiError(400, "invalid_action", "The selected file is not available.") from None
     elif kind == "url":
         url = action["url"]
-        parsed = urlsplit(url) if isinstance(url, str) else None
+        try:
+            parsed = urlsplit(url) if isinstance(url, str) else None
+            if parsed is not None:
+                _ = parsed.port
+        except ValueError as exc:
+            raise ApiError(400, "invalid_action", "Invalid web address.") from exc
         if (parsed is None or len(url) > 2048 or parsed.scheme not in {"http", "https"} or not parsed.hostname
                 or parsed.username or parsed.password or any(c.isspace() or ord(c) < 32 for c in url)):
             raise ApiError(400, "invalid_action", "Enter a web address starting with http:// or https://.")
@@ -86,7 +92,15 @@ class AutomationCoordinator:
         self._routing_errors = {}
         self._closed = False
         self._invalid = set()
-        self._restore()
+        self._runner_pending = False
+        self.store_unavailable = False
+        try:
+            self._restore()
+        except (ValueError, TypeError, OSError):
+            if not service.recover_stores:
+                raise
+            self.store_unavailable = True
+            self._error = "Assignment storage needs repair. The original file has been preserved."
 
     def _restore(self) -> None:
         with self._service._profile_store_lock(self._path):
@@ -134,6 +148,8 @@ class AutomationCoordinator:
         with self._lock:
             if self._closed:
                 return
+            if self._runner_pending:
+                self._configure_runner()
             for control, action in list(self._assignments.get(device_id, {}).items()):
                 if pending_only and action.get("type") != "default" and (device_id, control) not in self._routing_errors:
                     continue
@@ -146,6 +162,9 @@ class AutomationCoordinator:
                             self._apply_device(device_id, control, action)
                         self._forget_reset(device_id, control)
                     elif (device_id, control) not in self._invalid:
+                        if self._runner_pending and action.get("type") != "disabled":
+                            self._routing_errors[device_id, control] = self._error or "Assignment runner unavailable."
+                            continue
                         self._apply_device(device_id, control, action, wait=False)
                     self._routing_errors.pop((device_id, control), None)
                 except (ApiError, OSError, RuntimeError, ValueError) as exc:
@@ -195,18 +214,22 @@ class AutomationCoordinator:
                     bindings[CONTROLS[device_id][control]] = runnable
         return bindings
 
-    def _configure_runner(self) -> None:
+    def _configure_runner(self, *, strict=False) -> None:
         if self._automation is None:
             return
         bindings = self._bindings()
         try:
+            self._runner_pending = False
             self._automation.configure("devices" if bindings else None, bindings)
             if bindings:
                 self._automation.enable()
             else:
                 self._automation.disable()
         except (OSError, RuntimeError, ValueError) as exc:
+            self._runner_pending = True
             self._error = str(exc)
+            if strict:
+                raise
 
     def state(self) -> dict[str, Any]:
         with self._lock:
@@ -225,7 +248,16 @@ class AutomationCoordinator:
             raise ApiError(404, "not_found", "This control cannot be assigned.")
         if control in getattr(self._service.provider, "unsupported_controls", {}).get(device_id, ()):
             raise ApiError(409, "unsupported_setting", "This device cannot change this button independently.")
+        if self.store_unavailable:
+            raise ApiError(409, "store_recovery", self._error)
         action = validate_action(body)
+        runnable = runner_action(action)
+        validate = getattr(self._automation, "validate_bindings", None)
+        if runnable and validate:
+            try:
+                validate("devices", {CONTROLS[device_id][control]: runnable})
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise ApiError(400, "invalid_action", str(exc)) from exc
         with self._lock, self._service._profile_store_lock(self._path):
             assignments = {key: dict(value) for key, value in self._assignments.items()}
             if action["type"] == "default":
@@ -233,22 +265,26 @@ class AutomationCoordinator:
             else:
                 assignments.setdefault(device_id, {})[control] = action
             self._service._save({key: value for key, value in assignments.items() if value}, self._path)
+            old_assignments = self._assignments
+            self._assignments, self._error = assignments, None
             if self._automation is not None:
                 try:
+                    self._configure_runner(strict=True)
+                    if (device_id, control) in self._invalid:
+                        raise ApiError(409, "invalid_action", self._error or "Invalid assignment.")
                     self._apply_device(device_id, control, action)
                 except (ApiError, OSError, RuntimeError, ValueError) as exc:
                     # Keep the previously accepted assignment across both retry and restart.
-                    previous = {key: dict(value) for key, value in self._assignments.items()}
+                    previous = {key: dict(value) for key, value in old_assignments.items()}
                     if getattr(exc.__cause__ or exc, "restore_default", False):
                         previous.setdefault(device_id, {}).setdefault(control, {"type": "default"})
+                    self._assignments, self._error = previous, None
+                    self._configure_runner()
                     self._service._save(previous, self._path)
-                    self._assignments = previous
                     if isinstance(exc, ApiError):
                         raise
                     raise ApiError(409, "hardware_apply_failed", str(exc)) from exc
             self._routing_errors.pop((device_id, control), None)
-            self._assignments, self._error = assignments, None
-            self._configure_runner()
         return self.state()
 
     def default_requests(self):

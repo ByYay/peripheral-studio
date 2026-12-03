@@ -68,6 +68,25 @@ class ServiceTests(unittest.TestCase):
             self.service.update_preferences({"mouseLightIdle": False})
         self.assertTrue(self.service.preferences()["mouseLightIdle"])
 
+    def test_tray_indicators_persist_after_save_only_and_are_mode_specific(self):
+        applied = []
+        self.service.bind_battery_indicators(applied.append)
+        key = "trayBatteryIndicators"
+        self.assertFalse(self.service.update_preferences({key: False})[key])
+        self.service.update_preferences({"language": "en"})
+        with patch.object(self.service, "_save", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.service.update_preferences({key: True})
+        for invalid in (None, 1, "false"):
+            with self.subTest(invalid=invalid), self.assertRaises(ApiError):
+                self.service.update_preferences({key: invalid})
+        self.assertEqual(applied, [True, False])
+        self.assertFalse(self.service.preferences()[key])
+        reopened = DeviceService(self.directory.name)
+        self.addCleanup(reopened.close)
+        reopened.bind_battery_indicators(applied.append)
+        self.assertIs(applied[-1], False)
+        self.assertFalse((Path(self.directory.name) / "preferences.json").exists())
+
     def test_mouse_idle_minutes(self):
         configure = Mock()
         self.service.bind_mouse_idle(configure)

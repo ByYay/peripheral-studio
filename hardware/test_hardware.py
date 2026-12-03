@@ -55,6 +55,7 @@ class HardwareTests(unittest.TestCase):
 
     def test_write_is_not_readback(self):
         api, mouse = PeripheralAPI(allow_unverified_writes=True), Mock()
+        mouse.set_sensitivity.return_value = [0x6d]
         with patch.object(api, '_open', return_value=mouse):
             self.assertFalse(api.set_setting('aerox-3', 'dpi', 800)['readback_verified'])
         mouse.set_sensitivity.assert_called_once_with(800)

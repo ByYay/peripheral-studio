@@ -1,11 +1,6 @@
-"""Trusted desktop callbacks: URL actions, script approval and the script interpreter."""
+"""Trusted desktop callbacks: URL actions and script approval."""
 
-import json
 import os
-from pathlib import Path
-import shutil
-import subprocess
-import sys
 from urllib.parse import urlsplit
 
 from .strings import text
@@ -22,31 +17,6 @@ def open_url(url):
     # The shell's http(s) association is the browser chosen in Windows default apps;
     # only http(s) reaches it, so no other protocol handler or file can be started.
     os.startfile(url)
-
-
-def script_interpreter():
-    if not getattr(sys, "frozen", False):
-        return sys.executable
-    candidate = shutil.which("python")
-    if not candidate:
-        return None
-    path = Path(candidate).resolve()
-    if (path == Path(sys.executable).resolve() or path.name.lower() != "python.exe"
-            or "windowsapps" in {p.lower() for p in path.parts}):
-        return None
-    try:
-        result = subprocess.run(
-            [str(path), "-I", "-c", "import json,sys;print(json.dumps(list(sys.version_info[:2])))"],
-            capture_output=True, text=True, timeout=5, check=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        version = json.loads(result.stdout)
-        if (not isinstance(version, list) or len(version) != 2
-                or any(type(v) is not int for v in version) or tuple(version) < (3, 11)):
-            return None
-    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
-        return None
-    return str(path)
 
 
 def request_script_approval(window, review, language="en"):

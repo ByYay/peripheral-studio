@@ -5,7 +5,7 @@ import { LocalizedError, errorText, formatPercent, translate, translateServerMes
 test('Turkish writes the percent sign first and interpolates values', () => {
   assert.equal(formatPercent('tr', 75), '%75');
   assert.equal(formatPercent('en', 75), '75%');
-  assert.equal(translate('tr', 'notice.lowBattery', { names: 'Logitech G733' }), 'Düşük pil: Logitech G733.');
+  assert.equal(translate('tr', 'notice.profileSaved', { name: 'Oyun' }), '“Oyun” uygulanan ayarlardan kaydedildi.');
   assert.equal(translate('en', 'notice.profileSaved', { name: 'Focus' }), '“Focus” saved from applied settings.');
 });
 

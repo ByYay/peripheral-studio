@@ -38,9 +38,9 @@ Logitech G733 and SteelSeries Aerox 3 Wireless, without running three vendor sui
 | 🖥️ **Interactive 3D desk** | Procedurally modelled devices on a desk. Click a device and the camera flies to it; click a light zone, key or button to open its settings. The 3D lighting follows the device settings. |
 | 🌈 **Lighting** | Per-zone colors (2 on the headset, 3 on the mouse), brightness, static / breathing / color-cycle effects with slow, normal or fast speed where the device supports it. Keyboard backlight off, automatic or manual (levels 0–7). |
 | 🎯 **Mouse performance** | DPI from 100 to 18,000 in steps of 100 and polling rate of 125, 250, 500 or 1000 Hz. The pointer acceleration control changes the Windows pointer setting system-wide. |
-| ⌨️ **Key and button assignments** | MX Keys F4–F12 and Ins and the G733 microphone and power buttons can open a file or program, open a website in your default browser, control media, send a shortcut, do nothing, or keep their original function. |
+| ⌨️ **Key and button assignments** | The Aerox DPI button, MX Keys F4–F12 and Ins, and the G733 microphone and power buttons can open a file or program, open a website in your default browser, control media, send a shortcut, do nothing, or keep their original function. |
 | 🗂️ **Main and automatic profiles** | One main profile is always chosen. Automatic profiles apply during a time range (for example 22:00–07:00) or while a program runs (for example `game.exe`), and the chosen main profile returns when no rule holds. |
-| 🔋 **Battery monitoring** | Live battery levels and charging state, with low-battery alerts at 20% or below while discharging. |
+| 🔋 **Battery monitoring** | Optional taskbar icons for connected devices below 20%. A separate on-screen display reports charging changes and low battery at 20%, 10% and 5%. |
 | ♻️ **Settings that stick** | Saved targets are reapplied after reconnection. The interface can report pending or failed delivery separately from saving the profile. |
 | 🪶 **Tray first, light on resources** | Starts in the notification area without a window. The 3D window opens on a click and is fully released when closed. Optional start with Windows, single instance, local logs and crash recovery. |
 | 🌍 **English and Turkish** | The whole interface, tray menu and notifications follow the language you pick. |
@@ -51,10 +51,20 @@ Logitech G733 and SteelSeries Aerox 3 Wireless, without running three vendor sui
 |---|---|---|---|---|---|
 | **Logitech MX Keys Mini** | Logi Bolt receiver (HID++ 2.0) | ✅ | Backlight off / auto / manual 0–7 | – | F4–F12, Ins |
 | **Logitech G733** | Lightspeed receiver (HID++ 2.0) | ✅ estimated from voltage | 2 zones · static, breathing, color cycle · speed | – | Microphone button, short press of power |
-| **SteelSeries Aerox 3 Wireless** | 2.4 GHz dongle or USB cable ([rivalcfg](https://github.com/flozz/rivalcfg)) | ✅ | 3 zones · static, breathing, rainbow | DPI, polling rate | Hardware DPI button remapping unavailable |
+| **SteelSeries Aerox 3 Wireless** | 2.4 GHz dongle or USB cable ([rivalcfg](https://github.com/flozz/rivalcfg)) | ✅ | 3 zones · static, breathing, rainbow | DPI, polling rate | DPI button actions while Peripheral Studio is running |
 
 > [!NOTE]
 > Bluetooth is outside the supported connection paths. The Logitech drivers can read back supported settings. Aerox settings are write-only. A complete wired write means the command was sent; a wireless receiver also needs to reply. Neither confirms the final LED color or DPI by readback.
+
+## Taskbar battery indicators
+
+Open **Settings → Show taskbar icons for batteries below 20%**. Turn it off to hide the icons immediately. At exactly 20% the device has no taskbar icon. The separate **Battery notifications (OSD)** switch controls the pop-up alerts. Simulation has sample batteries below the threshold and saves its preferences separately.
+
+![Taskbar battery switch in simulation](docs/images/battery-settings.webp)
+
+## Aerox DPI button
+
+Apply your target DPI in the mouse settings, then open **DPI button** and select an action. The driver uses two identical sensitivity presets and listens for the button's preset-change report. Other mouse button assignments stay intact. A reported DPI reading is available when the mouse sends a CPI report.
 
 ## Lighting and idle behavior
 
